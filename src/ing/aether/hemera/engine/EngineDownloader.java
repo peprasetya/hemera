@@ -111,7 +111,8 @@ public final class EngineDownloader
       Map<String, Object> job) throws Exception
   {
     String variant = variantOf(engine, tag, assetName);
-    Path destDir = cfg.home.resolve("binary").resolve(engine).resolve(tag).resolve(variant);
+    String version = Engines.versionOfTag(tag);
+    Path destDir = cfg.home.resolve("binary").resolve(engine).resolve(version).resolve(variant);
     Files.createDirectories(destDir);
 
     // download to a temp file first
@@ -169,15 +170,36 @@ public final class EngineDownloader
     {
       files.filter(Files::isRegularFile).forEach(f -> f.toFile().setExecutable(true, false));
     }
+    if ("magnitude".equals(Engines.argStyle(cfg, engine)))
+      writeMagnitudeInstallation(binDir.resolve(serverBin), binDir.getParent());
 
     Map<String, Object> entry = Json.map(
-        "version", tag,
+        "version", version,
+        "tag", tag,
         "variant", variant,
         "asset", assetName,
         "path", cfg.home.relativize(destDir).toString(),
         "binDir", cfg.home.relativize(binDir).toString(),
         "installedAt", Instant.now().toString());
     cfg.addInstalled(engine, entry);
+  }
+
+  /**
+   * magnitude-inference refuses to serve unless an installation record beside it names its own
+   * build; Magnitude's installer writes one after unpacking, so hemera does the same, asking the
+   * binary for its build.
+   */
+  static void writeMagnitudeInstallation(Path bin, Path root) throws IOException, InterruptedException
+  {
+    Process p = new ProcessBuilder(bin.toString(), "version", "--json").redirectErrorStream(true).start();
+    String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+    if (p.waitFor() != 0)
+      throw new IOException("magnitude-inference version failed: " + out.strip());
+    String build = Json.str(Json.parseObj(out.strip()), "native_build", "");
+    if (build.isEmpty())
+      throw new IOException("magnitude-inference did not report its build: " + out.strip());
+    Files.writeString(root.resolve("installation.json"),
+        Json.write(Json.map("nativeBuild", build, "schemaVersion", 1)));
   }
 
   private static Path findBinDir(Path root, String serverBin) throws IOException

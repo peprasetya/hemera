@@ -66,6 +66,7 @@ one jar of about 370 KB you can drop on any machine.
 |---|---|---|---|---|
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | text, tools, reasoning, vision/audio input, embeddings | managed: every release and variant side by side | ROCm, Vulkan, CUDA, SYCL, CPU | `/v1/chat/completions` `/api/chat` `/v1/messages` `/v1/embeddings` |
 | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) | images, edits, video | managed, like llama.cpp | Vulkan, ROCm | `/v1/images/*` `/v1/videos` |
+| [Magnitude](https://github.com/magnitudedev/magnitude)'s `magnitude-inference` | text from mixture-of-experts models, in less memory | managed, like llama.cpp | Vulkan, CUDA | `/v1/chat/completions` `/api/chat` `/api/generate` |
 | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server` | transcription, translation, live dictation | `binaryPath` (build with `-DGGML_VULKAN=ON`) | Vulkan, CPU | `/v1/audio/transcriptions` `/v1/audio/translations` `/v1/realtime` |
 | [audio.cpp](https://github.com/0xShug0/audio.cpp) `audiocpp_server`; on the NPU, our fork [hemera-audio.cpp](https://github.com/peprasetya/hemera-audio.cpp) | text to speech, diarization, voice conversion | `binaryPath` (you build it) | Vulkan, CPU; XDNA NPU with the fork | `/v1/audio/speech` `/v1/audio/voices` `/v1/audio/voice-changer` |
 | [hemera-ocr-server](https://github.com/peprasetya/hemera-ocr-server) (PaddleOCR models on ONNX Runtime) | text in pictures, with positions | `binaryPath` (a Python venv), `"task": "ocr"` | CPU | `/v1/ocr` |
@@ -170,6 +171,37 @@ model file itself. Hemera detects that from the GGUF metadata and labels it, rat
 the model is text-only. Whether images then work depends on the engine build: upstream llama.cpp
 rejects the combined file, while ollama's fork loads it when `file` and `mmproj` point at the same
 path — see Custom engines.
+
+## Mixture-of-experts models on Magnitude
+
+[Magnitude](https://github.com/magnitudedev/magnitude)'s engine keeps in memory what a
+mixture-of-experts model's tokens need and reads the rest from the model file: Qwen4 35B-A3B at
+Q4_K_M and 32K context holds about 25 GB on it, against about 50 GB in llama-server at 262K.
+hemera installs it like llama.cpp — **Check releases** on the `magnitude` engine in the Engines tab
+— and runs the bare engine, without Magnitude's CLI or background service. A model on it:
+
+```json
+{ "name": "qwen4:magnitude", "engine": "magnitude",
+  "file": "/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf",
+  "args": ["-c", "32768", "--drafter", "auto"] }
+```
+
+`file` is the GGUF (its first part, if split); the engine looks only in that file's folder. Its
+`args` are not flags but settings hemera hands the engine's API: `-c` is the context, one of the
+engine's steps (32768, 65536, 131072, ...; leave it out and the engine takes the largest that fits,
+up to the model's whole context, which can cost much more memory), and `--drafter` is `auto` (the
+engine may download a speculative-decoding drafter) or `none`. Once the engine is up, hemera asks
+it what loading will take and makes room for exactly that, so `memoryMB` is not needed. The
+engine's first load of a model tunes its kernels for the GPU and takes minutes; the tuned kernels
+are kept in the engine's `cacheDir`. Drafters it downloads go to its `modelStore`. Both default to
+`magnitude/` under hemera's home; point them at a bigger disk in the engine's settings:
+
+```json
+"magnitude": { "modelStore": "/data/magnitude/store", "cacheDir": "/data/magnitude/cache" }
+```
+
+It serves chat only: `/v1/chat/completions`, ollama's `/api/chat`, and `/api/generate` (a prompt
+is sent as one user message). It runs only the model architectures Magnitude supports.
 
 ## Custom engines
 
@@ -763,6 +795,13 @@ cannot be left to ComfyUI: the free memory it reads from ROCm leaves out what th
 and everything else on the machine hold, so beside a language model it starts a 70 GB video job in
 65 GB and the kernel kills it. The built-in recipes carry figures measured on a 128 GB Strix Halo at
 their default settings; a much longer or larger job than that needs more.
+
+What each running engine actually holds is measured, not estimated: its GPU memory as the kernel
+counts it per process (the DRM `fdinfo`), plus the RAM it has written to itself (`RssAnon`; a model
+file read through mmap is left out, since the kernel can drop those pages). The dashboard shows it
+per model, `/hemera/api/status` gives it as `memory` (`gpuBytes`, `ramBytes`, `totalBytes`, and
+for Magnitude `engineReportedBytes`, what the engine says it allocated), and ollama's `/api/ps`
+gives it as `size` and `size_vram`.
 
 ## Configuration
 

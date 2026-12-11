@@ -89,12 +89,20 @@ public final class AdminApi
   {
     List<Object> instances = new ArrayList<>();
     for (Instance i : im.list())
+    {
+      ing.aether.hemera.engine.ProcessMemory.Usage mem = ing.aether.hemera.engine.ProcessMemory.of(i.process);
+      Map<String, Object> memory = Json.map("gpuBytes", mem.gpuBytes(), "ramBytes", mem.ramBytes(),
+          "totalBytes", mem.total());
+      if (i.engineMemory != null)
+        memory.put("engineReportedBytes", i.engineMemory.getAsLong());
       instances.add(Json.map(
           "name", i.name, "port", i.port, "pid", i.process.pid(),
           "engine", i.engineDesc,
+          "memory", memory,
           "startedAt", Instant.ofEpochMilli(i.startedAt).toString(),
           "lastUsed", Instant.ofEpochMilli(i.lastUsed).toString(),
           "keepAliveSeconds", i.keepAliveSec));
+    }
     List<Object> loading = new ArrayList<>();
     for (InstanceManager.LoadState l : im.loadStates())
       loading.add(Json.map("name", l.name(), "error", l.error(),

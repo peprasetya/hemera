@@ -22,7 +22,17 @@ public final class Engines
    */
   public static long versionKey(String tag)
   {
-    java.util.regex.Matcher m = FIRST_NUMBER.matcher(tag == null ? "" : tag);
+    String t = tag == null ? "" : tag;
+    // a dotted version (Magnitude's "0.3.25") orders part by part, so 0.3.25 comes after 0.3.9
+    java.util.regex.Matcher dotted = DOTTED.matcher(t);
+    if (dotted.find())
+    {
+      long key = 0;
+      for (int g = 1; g <= 3; g++)
+        key = key * 100_000 + (dotted.group(g) == null ? 0 : Math.min(99_999, Long.parseLong(dotted.group(g))));
+      return key;
+    }
+    java.util.regex.Matcher m = FIRST_NUMBER.matcher(t);
     try
     {
       return m.find() ? Long.parseLong(m.group()) : 0;
@@ -31,6 +41,20 @@ public final class Engines
     {
       return 0;
     }
+  }
+
+  private static final java.util.regex.Pattern DOTTED =
+      java.util.regex.Pattern.compile("^v?(\\d{1,5})\\.(\\d{1,5})(?:\\.(\\d{1,5}))?$");
+
+  /**
+   * The version a release is installed under. Most tags are one already ("b13098"); a tag that
+   * names its package ("@magnitudedev/cli@0.3.25") keeps only what follows the last '@', since
+   * its slash would otherwise become a directory.
+   */
+  public static String versionOfTag(String tag)
+  {
+    String v = tag.contains("@") ? tag.substring(tag.lastIndexOf('@') + 1) : tag;
+    return v.replaceAll("[^A-Za-z0-9._+-]", "_");
   }
 
   /**
@@ -75,7 +99,8 @@ public final class Engines
    * How hemera builds an engine's command line: "llama" (llama-server and forks: --host/--port,
    * -m, --mmproj), "sd" (stable-diffusion.cpp's sd-server: --listen-ip/--listen-port,
    * --diffusion-model, --vae, --llm, ...), "whisper" (whisper.cpp's whisper-server: --host/--port,
-   * -m), "audiocpp" (audio.cpp's audiocpp_server: a generated --config naming the model) or "custom"
+   * -m), "audiocpp" (audio.cpp's audiocpp_server: a generated --config naming the model),
+   * "magnitude" (magnitude-inference: a generated models config, then loaded through its API) or "custom"
    * (only the configured args). An explicit "argStyle" on the engine wins;
    * otherwise it is recognised from the server binary's name.
    */
@@ -94,6 +119,8 @@ public final class Engines
       return "whisper";
     if (bin.contains("audiocpp_server"))
       return "audiocpp";
+    if (bin.contains("magnitude-inference"))
+      return "magnitude";
     if (bin.contains("llama-server"))
       return "llama";
     return "custom";

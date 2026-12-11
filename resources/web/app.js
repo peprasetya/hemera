@@ -157,7 +157,7 @@ async function renderDashboard() {
   const loadRows = (STATUS.loading || []).map(l => `
     <tr>
       <td class="mono" data-label="Model">${esc(l.name)}</td>
-      <td colspan="5" class="small ${l.error ? "" : "muted"}" data-label="Status" ${l.error ? 'style="color:var(--danger)"' : ""}>
+      <td colspan="6" class="small ${l.error ? "" : "muted"}" data-label="Status" ${l.error ? 'style="color:var(--danger)"' : ""}>
         ${l.error ? "load failed: " + esc(l.error) : "loading… " + l.elapsedSeconds + "s"}</td>
       <td class="actions">${l.error ? `<button class="btn xs" data-dismiss="${esc(l.name)}">Dismiss</button>`
         : '<span class="badge warn">starting</span>'}</td>
@@ -168,6 +168,8 @@ async function renderDashboard() {
       <td data-label="Engine binary">${esc(i.engine)}</td>
       <td class="mono" data-label="Port">${i.port}</td>
       <td class="mono" data-label="PID">${i.pid}</td>
+      <td class="mono small" data-label="Memory" title="${i.memory ? "GPU " + humanSize(i.memory.gpuBytes) + " + RAM " + humanSize(i.memory.ramBytes)
+        + (i.memory.engineReportedBytes ? "; the engine says " + humanSize(i.memory.engineReportedBytes) : "") : ""}">${i.memory ? humanSize(i.memory.totalBytes) : ""}</td>
       <td class="small muted" data-label="Started">${esc(i.startedAt.replace("T", " ").slice(0, 19))}</td>
       <td class="small muted" data-label="Keep-alive">${i.keepAliveSeconds < 0 ? "forever" : i.keepAliveSeconds + "s"}</td>
       <td class="actions"><button class="btn danger xs" data-stop="${esc(i.name)}">Stop</button></td>
@@ -180,10 +182,10 @@ async function renderDashboard() {
         <button class="btn xs" id="dash-refresh">Refresh</button>
       </div>
       <div class="tablewrap"><table class="stack">
-        <thead><tr><th>Model</th><th>Engine binary</th><th>Port</th><th>PID</th><th>Started</th><th>Keep-alive</th><th></th></tr></thead>
+        <thead><tr><th>Model</th><th>Engine binary</th><th>Port</th><th>PID</th><th>Memory</th><th>Started</th><th>Keep-alive</th><th></th></tr></thead>
         <tbody>
         ${loadRows}
-        ${rows || (loadRows ? "" : '<tr><td colspan="7" class="muted">Nothing loaded. Load a model from the Models tab, or it starts on the first API request.</td></tr>')}
+        ${rows || (loadRows ? "" : '<tr><td colspan="8" class="muted">Nothing loaded. Load a model from the Models tab, or it starts on the first API request.</td></tr>')}
         </tbody>
       </table></div>
     </div>
@@ -858,7 +860,9 @@ function renderReleaseList(engine) {
       showAllAssets || tracked.some(t => a.name.includes(t)));
     if (!assets.length) return "";
     const assetRows = assets.map(a => {
-      const installed = [...installedKeys].some(k => k.startsWith(rel.tag + "/") && a.name.includes(k.split("/")[1]));
+      // a tag naming its package ("@magnitudedev/cli@0.3.25") is installed under its version alone
+      const version = rel.tag.includes("@") ? rel.tag.slice(rel.tag.lastIndexOf("@") + 1) : rel.tag;
+      const installed = [...installedKeys].some(k => k.startsWith(version + "/") && a.name.includes(k.split("/")[1]));
       return `<div class="row spread" style="padding:3px 0">
         <span class="mono small">${esc(a.name)} <span class="muted">(${humanSize(a.size)})</span></span>
         <button class="btn xs ${installed ? "" : "primary"}" data-install="${esc(engine)}"

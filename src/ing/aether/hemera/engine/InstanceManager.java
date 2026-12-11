@@ -165,17 +165,25 @@ public final class InstanceManager
     Runnable release = gpuReleaser;
     if (release != null && Engines.usesGpu(cfg, model))
       release.run();
-    if (!Engines.isOcrModel(cfg, model))
-      makeRoom(name, estimate(model, file, mmproj));
-
-    List<String> cmd = new ArrayList<>();
-    cmd.add(bin);
     // Anything that is a llama-server gets the -m/--mmproj treatment, including forks such as
     // the one ollama bundles; sd-server gets stable-diffusion.cpp's own spelling. Override with
     // "argStyle": "llama" | "sd" | "custom" on the engine.
     String style = Engines.argStyle(cfg, engineName);
+    boolean magnitude = "magnitude".equals(style);
+    // Magnitude says itself what loading will take, once it has looked at the model: room is
+    // made then (below), unless the entry gives memoryMB
+    if (!Engines.isOcrModel(cfg, model) && (!magnitude || Json.num(model, "memoryMB", 0) > 0))
+      makeRoom(name, estimate(model, file, mmproj));
+
+    List<String> cmd = new ArrayList<>();
+    cmd.add(bin);
     Map<String, Object> extraFiles = Json.obj(model.get("extraFiles"));
-    if ("llama".equals(style))
+    if (magnitude)
+    {
+      cmd.clear();
+      cmd.addAll(MagnitudeEngine.command(cfg, engineCfg, name, Path.of(bin), port, file));
+    }
+    else if ("llama".equals(style))
     {
       cmd.add("--host");
       cmd.add("127.0.0.1");
@@ -267,7 +275,7 @@ public final class InstanceManager
       cmd.add(String.valueOf(port));
       cmd.add("--no-ui");
     }
-    if (!"custom".equals(style) && !"audiocpp".equals(style))
+    if (!"custom".equals(style) && !"audiocpp".equals(style) && !magnitude)
     {
       for (Map.Entry<String, Object> e : extraFiles.entrySet())
       {
@@ -276,10 +284,14 @@ public final class InstanceManager
         cmd.add(Config.expandUser(String.valueOf(e.getValue())));
       }
     }
-    for (String a : Json.strList(engineCfg, "defaultArgs"))
-      cmd.add(substitute(a, port, file, mmproj));
-    for (String a : Json.strList(model, "args"))
-      cmd.add(substitute(a, port, file, mmproj));
+    // a Magnitude model's args are settings hemera hands its API (context, drafter), not flags
+    if (!magnitude)
+    {
+      for (String a : Json.strList(engineCfg, "defaultArgs"))
+        cmd.add(substitute(a, port, file, mmproj));
+      for (String a : Json.strList(model, "args"))
+        cmd.add(substitute(a, port, file, mmproj));
+    }
 
     ProcessBuilder pb = new ProcessBuilder(cmd);
     pb.redirectErrorStream(true);
@@ -344,6 +356,17 @@ public final class InstanceManager
         HttpResponse<String> resp = health.send(req, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() == 200)
         {
+          if (magnitude)
+            try
+            {
+              MagnitudeEngine.load(instance, model, file, deadline, this::makeRoom);
+              Instance.servedAt(port, instance);
+            }
+            catch (Exception e)
+            {
+              stopProcess(proc);
+              throw e;
+            }
           Log.info("instance", "'" + name + "' is ready on port " + port);
           instance.touch();
           return instance;

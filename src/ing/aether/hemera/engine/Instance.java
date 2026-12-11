@@ -16,7 +16,35 @@ public final class Instance
   public volatile long lastUsed;
   public volatile long keepAliveSec;
 
+  /** The model name the engine knows this model by, when it is not hemera's (Magnitude's ids); null otherwise. */
+  public volatile String upstreamModel;
+
+  /** Bytes the engine itself says it holds for the model, for engines that can tell (Magnitude); null otherwise. */
+  public volatile java.util.function.LongSupplier engineMemory;
+
   private final ArrayDeque<String> recentOutput = new ArrayDeque<>();
+
+  /** Engines whose model hemera must name their way, by port, for requests sent there. */
+  private static final java.util.Map<Integer, Instance> BY_PORT = new java.util.concurrent.ConcurrentHashMap<>();
+
+  static void servedAt(int port, Instance instance)
+  {
+    BY_PORT.put(port, instance);
+  }
+
+  /** The model name the engine on this local port wants in a request's "model", or null to leave it. */
+  public static String upstreamModelAt(int port)
+  {
+    Instance i = BY_PORT.get(port);
+    if (i == null)
+      return null;
+    if (!i.alive())
+    {
+      BY_PORT.remove(port, i);
+      return null;
+    }
+    return i.upstreamModel;
+  }
 
   public Instance(String name, Process process, int port, String engineDesc, long keepAliveSec)
   {

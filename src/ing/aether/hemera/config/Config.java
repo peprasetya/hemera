@@ -59,6 +59,7 @@ public final class Config
       data.put("engines", engines);
     engines.computeIfAbsent("llama.cpp", k -> defaultLlamaCpp());
     engines.computeIfAbsent("sd.cpp", k -> defaultSdCpp());
+    engines.computeIfAbsent("magnitude", k -> defaultMagnitude());
   }
 
   private static Map<String, Object> defaults()
@@ -71,6 +72,7 @@ public final class Config
     Map<String, Object> engines = new LinkedHashMap<>();
     engines.put("llama.cpp", defaultLlamaCpp());
     engines.put("sd.cpp", defaultSdCpp());
+    engines.put("magnitude", defaultMagnitude());
     m.put("engines", engines);
     m.put("models", new ArrayList<>());
     m.put("proxies", new ArrayList<>());
@@ -85,6 +87,28 @@ public final class Config
     e.put("healthPath", "/health");
     e.put("trackedVariants", new ArrayList<>(List.of("ubuntu-vulkan-x64", "ubuntu-rocm")));
     e.put("defaultArgs", new ArrayList<>(List.of("--no-webui", "-ngl", "99", "--jinja")));
+    e.put("libraryAutoDetect", Boolean.TRUE);
+    e.put("libraryPaths", new ArrayList<>());
+    e.put("installed", new ArrayList<>());
+    return e;
+  }
+
+  /**
+   * Magnitude's inference engine (magnitude-inference), for mixture-of-experts models: it keeps
+   * what each token needs in memory and reads the rest from the model file. hemera runs the bare
+   * engine from its GitHub release, without Magnitude's own CLI and service. Its model store
+   * (drafters it downloads) and cache (tuned kernels) default to under hemera's home; set
+   * "modelStore" and "cacheDir" on the engine to put them on a bigger disk.
+   */
+  private static Map<String, Object> defaultMagnitude()
+  {
+    Map<String, Object> e = new LinkedHashMap<>();
+    e.put("repo", "magnitudedev/magnitude");
+    e.put("serverBin", "magnitude-inference");
+    e.put("argStyle", "magnitude");
+    e.put("healthPath", "/health");
+    e.put("trackedVariants", new ArrayList<>(List.of("icn-base-linux-x64-gnu")));
+    e.put("defaultArgs", new ArrayList<>());
     e.put("libraryAutoDetect", Boolean.TRUE);
     e.put("libraryPaths", new ArrayList<>());
     e.put("installed", new ArrayList<>());

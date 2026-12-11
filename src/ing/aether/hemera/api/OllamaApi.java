@@ -178,12 +178,20 @@ public final class OllamaApi
         {
         }
       }
+      // what the engine holds, as ollama reports it; the file's size only when nothing could be measured
+      ing.aether.hemera.engine.ProcessMemory.Usage mem = ing.aether.hemera.engine.ProcessMemory.of(i.process);
+      long vram = size;
+      if (mem.total() > 0)
+      {
+        size = mem.total();
+        vram = mem.gpuBytes();
+      }
       String expires = i.keepAliveSec < 0 ? "0001-01-01T00:00:00Z"
           : Instant.ofEpochMilli(i.lastUsed + i.keepAliveSec * 1000L).toString();
       out.add(Json.map("name", i.name, "model", i.name, "size", size, "digest", digest(i.name),
           "details", Json.map("parent_model", "", "format", "gguf", "family", "llama",
               "families", List.of("llama"), "parameter_size", "", "quantization_level", ""),
-          "expires_at", expires, "size_vram", size));
+          "expires_at", expires, "size_vram", vram));
     }
     Router.sendJson(ex, 200, Json.map("models", out));
   }
@@ -332,6 +340,16 @@ public final class OllamaApi
 
     long startNs = System.nanoTime();
     Map<String, Object> oBody = Dialects.ollamaGenerateToOpenai(body);
+    // Magnitude serves chat only: a plain prompt goes to it as one user message
+    if (inst.upstreamModel != null && oBody.get("prompt") instanceof String p)
+    {
+      oBody.remove("prompt");
+      List<Object> messages = new ArrayList<>();
+      if (!Json.str(body, "system", "").isEmpty())
+        messages.add(Json.map("role", "system", "content", Json.str(body, "system", "")));
+      messages.add(Json.map("role", "user", "content", p));
+      oBody.put("messages", messages);
+    }
     boolean multimodal = oBody.containsKey("messages");
     String url = "http://127.0.0.1:" + inst.port + (multimodal ? "/v1/chat/completions" : "/v1/completions");
     if (Json.bool(body, "stream", true))

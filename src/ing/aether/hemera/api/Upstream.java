@@ -27,6 +27,7 @@ public final class Upstream
 
   private static HttpRequest.Builder request(String url, Map<String, Object> body, Map<String, String> headers)
   {
+    body = withEngineModel(url, body);
     HttpRequest.Builder b = HttpRequest.newBuilder()
         .uri(URI.create(url))
         .header("Content-Type", "application/json")
@@ -35,6 +36,32 @@ public final class Upstream
     if (headers != null)
       headers.forEach(b::header);
     return b;
+  }
+
+  /**
+   * A request to a local engine that knows its model by its own id (Magnitude) gets that id as
+   * "model"; llama-server and the rest ignore the field, so they are left alone.
+   */
+  private static Map<String, Object> withEngineModel(String url, Map<String, Object> body)
+  {
+    if (body == null || !url.startsWith("http://127.0.0.1:"))
+      return body;
+    try
+    {
+      String rest = url.substring("http://127.0.0.1:".length());
+      int end = rest.indexOf('/');
+      String id = ing.aether.hemera.engine.Instance.upstreamModelAt(
+          Integer.parseInt(end < 0 ? rest : rest.substring(0, end)));
+      if (id == null)
+        return body;
+      Map<String, Object> copy = new java.util.LinkedHashMap<>(body);
+      copy.put("model", id);
+      return copy;
+    }
+    catch (NumberFormatException e)
+    {
+      return body;
+    }
   }
 
   /** POST returning the raw body stream (for SSE relays). Throws HttpError on non-2xx. */
