@@ -72,9 +72,16 @@ public final class GgufReader
         String key = string(in);
         int type = (int) u32(in);
         Object val = value(in, type);
-        // tokenizer payloads are huge and useless for configuration purposes
+        // tokenizer payloads are huge and useless for configuration purposes; of the chat
+        // template only what it lets a request set about thinking is kept
         if (val != SKIPPED && !key.startsWith("tokenizer."))
           meta.put(key, val);
+        else if ("tokenizer.chat_template".equals(key) && val instanceof String template)
+        {
+          Map<String, Object> thinking = Thinking.fromTemplate(template);
+          if (thinking != null)
+            meta.put("hemera.thinking", thinking);
+        }
       }
       // A language model always declares general.architecture. Diffusion weights converted for
       // stable-diffusion.cpp often carry no metadata at all (Qwen-Image ships zero KV pairs), so

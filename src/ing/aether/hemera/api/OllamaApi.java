@@ -133,7 +133,8 @@ public final class OllamaApi
         "details", Json.map("parent_model", "", "format", "gguf",
             "family", arch, "families", List.of(arch),
             "parameter_size", Json.str(meta, "hemera.params", "unknown"),
-            "quantization_level", Json.str(meta, "hemera.quant", "unknown")));
+            "quantization_level", Json.str(meta, "hemera.quant", "unknown")),
+        "hemera", OpenAiApi.describe(cfg, m));
   }
 
   /** Ollama's capability words, plus "image" for the models sd.cpp serves and "transcription" for whisper.cpp's, "speech" for audio.cpp's text to speech. */
@@ -158,6 +159,9 @@ public final class OllamaApi
       caps.add("vision");
     if (Json.bool(meta, "hemera.audio", false))
       caps.add("audio");
+    // ollama's word for a model that takes "think"; what it can be set to is in the hemera object
+    if (ing.aether.hemera.model.Thinking.forModel(m, meta) != null)
+      caps.add("thinking");
     return caps;
   }
 
@@ -243,7 +247,8 @@ public final class OllamaApi
             "parameter_size", Json.str(meta, "hemera.params", "unknown"),
             "quantization_level", Json.str(meta, "hemera.quant", "unknown")),
         "model_info", meta,
-        "capabilities", caps));
+        "capabilities", caps,
+        "hemera", OpenAiApi.describe(cfg, m)));
   }
 
   // ---- inference ----------------------------------------------------------

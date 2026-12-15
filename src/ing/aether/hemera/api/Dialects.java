@@ -82,7 +82,26 @@ public final class Dialects
       out.put("tools", body.get("tools"));
     if (body.get("format") != null && "json".equals(body.get("format")))
       out.put("response_format", Json.map("type", "json_object"));
+    think(body.get("think"), out);
     return out;
+  }
+
+  /**
+   * Ollama's "think": true or false switches thinking on or off (the template's enable_thinking),
+   * a word ("low", "high", ...) is the effort, passed on as reasoning_effort. Which words a model
+   * takes is in its "hemera.thinking".
+   */
+  static void think(Object think, Map<String, Object> out)
+  {
+    if (think instanceof Boolean on)
+      out.put("chat_template_kwargs", Json.map("enable_thinking", on));
+    else if (think instanceof String word && !word.isBlank())
+    {
+      if ("true".equals(word) || "false".equals(word))
+        out.put("chat_template_kwargs", Json.map("enable_thinking", Boolean.valueOf(word)));
+      else
+        out.put("reasoning_effort", word);
+    }
   }
 
   public static Map<String, Object> ollamaGenerateToOpenai(Map<String, Object> body)

@@ -47,24 +47,9 @@ public final class OpenAiApi
     List<Object> data = new ArrayList<>();
     long created = System.currentTimeMillis() / 1000;
     for (Map<String, Object> m : cfg.models())
-    {
-      boolean image = ing.aether.hemera.engine.Engines.isImageModel(cfg, m);
-      boolean heard = ing.aether.hemera.engine.Engines.isTranscriptionModel(cfg, m);
-      boolean spoken = ing.aether.hemera.engine.Engines.isSpeechModel(cfg, m);
-      boolean speakers = ing.aether.hemera.engine.Engines.isDiarizationModel(cfg, m);
-      boolean changer = ing.aether.hemera.engine.Engines.isVoiceChangerModel(cfg, m);
-      boolean reads = ing.aether.hemera.engine.Engines.isOcrModel(cfg, m);
-      boolean moves = ing.aether.hemera.engine.Engines.isMotionModel(cfg, m);
       data.add(Json.map("id", Json.str(m, "name", "?"), "object", "model",
           "created", created, "owned_by", "hemera",
-          "hemera", Json.map("kind", image ? "image" : heard ? "transcription" : spoken ? "speech"
-                  : speakers ? "diarization" : changer ? "voice-changer" : reads ? "ocr" : moves ? "motion" : "text",
-              "backend", Json.str(m, "engine", "llama.cpp"),
-              "endpoint", image ? "/v1/images/generations" : heard ? "/v1/audio/transcriptions"
-                  : spoken ? "/v1/audio/speech" : speakers ? "/v1/audio/transcriptions"
-                  : changer ? "/v1/audio/voice-changer" : reads ? "/v1/ocr"
-                  : moves ? "/v1/motion/generations" : "/v1/chat/completions")));
-    }
+          "hemera", describe(cfg, m)));
     for (Map<String, Object> p : cfg.proxies())
       data.add(Json.map("id", Json.str(p, "name", "?"), "object", "model",
           "created", created, "owned_by", "hemera-proxy",
@@ -74,6 +59,46 @@ public final class OpenAiApi
         data.add(Json.map("id", o.id(), "object", "model", "created", created, "owned_by", "comfyui",
             "hemera", ComfyBridge.describe(o)));
     return data;
+  }
+
+  /**
+   * The "hemera" object of a configured model, the same in /v1/models and in ollama's /api/tags
+   * and /api/show: what it is for, where to send requests, and for a chat model that thinks, what
+   * its thinking can be set to.
+   */
+  static Map<String, Object> describe(Config cfg, Map<String, Object> m)
+  {
+    boolean image = ing.aether.hemera.engine.Engines.isImageModel(cfg, m);
+    boolean heard = ing.aether.hemera.engine.Engines.isTranscriptionModel(cfg, m);
+    boolean spoken = ing.aether.hemera.engine.Engines.isSpeechModel(cfg, m);
+    boolean speakers = ing.aether.hemera.engine.Engines.isDiarizationModel(cfg, m);
+    boolean changer = ing.aether.hemera.engine.Engines.isVoiceChangerModel(cfg, m);
+    boolean reads = ing.aether.hemera.engine.Engines.isOcrModel(cfg, m);
+    boolean moves = ing.aether.hemera.engine.Engines.isMotionModel(cfg, m);
+    boolean text = !(image || heard || spoken || speakers || changer || reads || moves);
+    Map<String, Object> d = Json.map("kind", image ? "image" : heard ? "transcription" : spoken ? "speech"
+            : speakers ? "diarization" : changer ? "voice-changer" : reads ? "ocr" : moves ? "motion" : "text",
+        "backend", Json.str(m, "engine", "llama.cpp"),
+        "endpoint", image ? "/v1/images/generations" : heard ? "/v1/audio/transcriptions"
+            : spoken ? "/v1/audio/speech" : speakers ? "/v1/audio/transcriptions"
+            : changer ? "/v1/audio/voice-changer" : reads ? "/v1/ocr"
+            : moves ? "/v1/motion/generations" : "/v1/chat/completions");
+    if (text)
+    {
+      Map<String, Object> thinking = ing.aether.hemera.model.Thinking.forModel(m, meta(m));
+      if (thinking != null)
+        d.put("thinking", thinking);
+    }
+    return d;
+  }
+
+  /** A model's GGUF metadata (cached by the reader), or nothing when it has no GGUF file. */
+  static Map<String, Object> meta(Map<String, Object> m)
+  {
+    String file = Config.expandUser(Json.str(m, "file", ""));
+    if (file.isEmpty() || !java.nio.file.Files.isRegularFile(java.nio.file.Path.of(file)))
+      return Json.map();
+    return ing.aether.hemera.model.GgufReader.read(java.nio.file.Path.of(file));
   }
 
   private void model(HttpExchange ex) throws Exception

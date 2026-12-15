@@ -24,7 +24,12 @@ The list is OpenAI-shaped, and every entry also carries a `hemera` object:
   "object": "list",
   "data": [
     { "id": "gemma4:12b", "object": "model", "created": 1791656743, "owned_by": "hemera",
-      "hemera": { "kind": "text", "backend": "llama.cpp", "endpoint": "/v1/chat/completions" } },
+      "hemera": { "kind": "text", "backend": "llama.cpp", "endpoint": "/v1/chat/completions",
+                  "thinking": { "on": false, "switch": true } } },
+
+    { "id": "qwen4:magnitude", "object": "model", "created": 1791656743, "owned_by": "hemera",
+      "hemera": { "kind": "text", "backend": "magnitude", "endpoint": "/v1/chat/completions",
+                  "thinking": { "on": true, "efforts": ["xhigh", "high", "low", "off"], "default": "high", "switch": true } } },
 
     { "id": "qwen-image-2.1", "object": "model", "created": 1791656743, "owned_by": "hemera",
       "hemera": { "kind": "image", "backend": "sd.cpp", "endpoint": "/v1/images/generations" } },
@@ -63,6 +68,7 @@ The list is OpenAI-shaped, and every entry also carries a `hemera` object:
 | `backend` | `llama.cpp`, `sd.cpp`, `audio.cpp`, `audio.cpp-npu`, `proxy`, `comfyui`, … Informational. |
 | `family`, `title`, `description` | ComfyUI models only. `title` and `description` are fit to show to a user. |
 | `parameters` | ComfyUI models only. The request fields this model accepts — see below. |
+| `thinking` | Chat models that think before answering only. What a request can set about it — see [Thinking](#thinking). |
 
 **The list is live.** ComfyUI models are discovered, not configured: when someone adds or removes
 a model file in ComfyUI, the list changes within 30 seconds. Do not hard-code model ids; read the
@@ -87,7 +93,7 @@ For clients built on the Ollama API. Entries have Ollama's usual fields, and eve
 
 | `capabilities` contains | The model |
 |---|---|
-| `completion` (often with `tools`, `vision`, `audio`) | chats — Ollama's standard words |
+| `completion` (often with `tools`, `vision`, `audio`, `thinking`) | chats — Ollama's standard words; `thinking`: it thinks before answering, see [Thinking](#thinking) |
 | `image` | generates images |
 | `video` | generates video |
 | `3d` | generates 3D meshes |
@@ -97,8 +103,34 @@ For clients built on the Ollama API. Entries have Ollama's usual fields, and eve
 | `diarization` | tells speakers apart (used by `diarized_json`) |
 
 A chat client should offer only models whose capabilities include `completion`. The `hemera`
-object is identical to the one in `/v1/models` and is present for ComfyUI models. Generation
+object is identical to the one in `/v1/models` and is present for every model. Generation
 itself always goes through the `/v1/...` endpoints below; there is no Ollama-style route for it.
+
+### Thinking
+
+A chat model that thinks before it answers says so in `hemera.thinking`. The values come from
+the model's own chat template and from how hemera starts it, so they differ by model:
+
+| `thinking` field | Meaning |
+|---|---|
+| `on` | `true` when it thinks if the request says nothing about thinking. |
+| `efforts` | The words `reasoning_effort` takes (`"low"`, `"high"`, …), in the template's order. Absent when it takes none. `"off"` among them turns thinking off. |
+| `range` | `[min, max]` when `reasoning_effort` may also be a number (Inkling: `0.0`–`0.99`). |
+| `default` | The effort used when the request names none. |
+| `switch` | `true` when thinking can be switched on and off as a whole (below). |
+
+How to ask for it in `POST /v1/chat/completions`:
+
+- An effort: `"reasoning_effort": "low"`, one of `efforts` (or a number within `range`).
+  Anything else is refused with an error naming the value.
+- On or off: `"chat_template_kwargs": {"enable_thinking": false}` (or `true`), where `switch` is true.
+  A model whose `on` is `false` thinks only when asked like this.
+- Ollama's `/api/chat` takes Ollama's own `"think"`: `true`/`false` is the switch, a word
+  (`"low"`, `"high"`, …) is the effort.
+
+The thinking comes back apart from the answer: `message.reasoning_content` from `/v1/chat/completions`
+(`delta.reasoning_content` when streaming), `message.thinking` from `/api/chat`. Models without
+`thinking` take none of these fields; leave them out.
 
 ### Parameter descriptions
 
