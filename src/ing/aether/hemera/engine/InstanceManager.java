@@ -53,6 +53,9 @@ public final class InstanceManager
 
   private final Map<String, LoadState> loads = new ConcurrentHashMap<>();
 
+  /** Engines started but not yet ready, so that a load can be stopped part way. */
+  private final Map<String, Instance> starting = new ConcurrentHashMap<>();
+
   /**
    * Start a model in the background and report progress through {@link #loadStates()}.
    * Loading a large model takes minutes, far longer than a browser will wait on one request,
@@ -78,6 +81,11 @@ public final class InstanceManager
       }
       catch (Exception e)
       {
+        if (e instanceof HttpError he && he.status == 499)
+        {
+          loads.remove(name);
+          return;
+        }
         Log.error("instance", "Loading '" + name + "' failed", e);
         loads.put(name, new LoadState(name, started, String.valueOf(e.getMessage())));
       }
@@ -112,8 +120,18 @@ public final class InstanceManager
           return existing;
         }
         instances.remove(name);
+        if (existing.process.isAlive())
+          stopProcess(existing.process); // the engine dropped the model but runs on
       }
-      Instance started = start(model);
+      Instance started;
+      try
+      {
+        started = start(model);
+      }
+      finally
+      {
+        starting.remove(name);
+      }
       instances.put(name, started);
       engineChanges.incrementAndGet();
       loads.remove(name);
@@ -338,6 +356,7 @@ public final class InstanceManager
     preferOomVictim(proc);
     long keepAlive = Json.num(model, "keepAliveSeconds", cfg.defaultKeepAlive());
     Instance instance = new Instance(name, proc, port, engineDesc, keepAlive);
+    starting.put(name, instance);
     pumpOutput(instance);
 
     String healthPath = Json.str(engineCfg, "healthPath", "/health");
@@ -345,6 +364,8 @@ public final class InstanceManager
     long deadline = System.currentTimeMillis() + timeoutMs;
     while (System.currentTimeMillis() < deadline)
     {
+      if (instance.cancelled)
+        throw new HttpError(499, "loading '" + name + "' was stopped");
       if (!proc.isAlive())
         throw new HttpError(500, "engine process for '" + name + "' exited (code " + proc.exitValue()
             + "). Recent output:\n" + String.join("\n", instance.recentOutput()));
@@ -359,7 +380,7 @@ public final class InstanceManager
           if (magnitude)
             try
             {
-              MagnitudeEngine.load(instance, model, file, deadline, this::makeRoom);
+              MagnitudeEngine.load(instance, engineCfg, model, file, deadline, this::makeRoom);
               Instance.servedAt(port, instance);
             }
             catch (Exception e)
@@ -607,7 +628,16 @@ public final class InstanceManager
   {
     Instance i = instances.remove(name);
     if (i == null)
-      return false;
+    {
+      // still loading: stop the engine, and the load gives up as soon as it notices
+      i = starting.remove(name);
+      if (i == null)
+        return false;
+      i.cancelled = true;
+      Log.info("instance", "Stopping '" + name + "' while it loads (pid " + i.process.pid() + ")");
+      stopProcess(i.process);
+      return true;
+    }
     Log.info("instance", "Stopping '" + name + "' (pid " + i.process.pid() + ")");
     stopProcess(i.process);
     engineChanges.incrementAndGet();
@@ -781,6 +811,13 @@ public final class InstanceManager
           if (!i.alive())
           {
             instances.remove(i.name);
+            continue;
+          }
+          if (i.engineServes != null && !i.busy() && !i.engineServes.getAsBoolean())
+          {
+            Log.warn("instance", "The engine of '" + i.name + "' dropped the model; stopping it");
+            i.dropped = true;
+            stop(i.name);
             continue;
           }
           if (i.busy())

@@ -200,6 +200,15 @@ are kept in the engine's `cacheDir`. Drafters it downloads go to its `modelStore
 "magnitude": { "modelStore": "/data/magnitude/store", "cacheDir": "/data/magnitude/cache" }
 ```
 
+Each Magnitude model may hold at most 30 GB (`memoryMB` 30720 on the `magnitude` engine; a model's
+own `memoryMB` overrides it). What does not fit stays in the file and is read as tokens need it, so a
+model larger than its ceiling still loads, only slower, and leaves the rest of memory to other models.
+On a Strix Halo, Qwen3.8 Flash-Next at UD-Q4_K_XL (106 GB) runs at about 7.5 tok/s with 30 GB,
+13 with 45 GB and 20 with 60 GB. The ceiling is set when the model loads: change it, then reload the
+model (lowered under a loaded model, Magnitude drops the model, and hemera stops the engine when it
+notices). Without a ceiling Magnitude can take far more GPU memory while loading than its plan says,
+enough to exhaust the amdgpu driver.
+
 It serves chat only: `/v1/chat/completions`, ollama's `/api/chat`, and `/api/generate` (a prompt
 is sent as one user message). It runs only the model architectures Magnitude supports.
 

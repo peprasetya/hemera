@@ -98,7 +98,8 @@ public final class Config
    * what each token needs in memory and reads the rest from the model file. hemera runs the bare
    * engine from its GitHub release, without Magnitude's own CLI and service. Its model store
    * (drafters it downloads) and cache (tuned kernels) default to under hemera's home; set
-   * "modelStore" and "cacheDir" on the engine to put them on a bigger disk.
+   * "modelStore" and "cacheDir" on the engine to put them on a bigger disk. "memoryMB" caps what the
+   * engine holds per model (a model's own memoryMB overrides it); the rest is read from disk.
    */
   private static Map<String, Object> defaultMagnitude()
   {
@@ -107,6 +108,7 @@ public final class Config
     e.put("serverBin", "magnitude-inference");
     e.put("argStyle", "magnitude");
     e.put("healthPath", "/health");
+    e.put("memoryMB", 30720L);
     e.put("trackedVariants", new ArrayList<>(List.of("icn-base-linux-x64-gnu")));
     e.put("defaultArgs", new ArrayList<>());
     e.put("libraryAutoDetect", Boolean.TRUE);

@@ -22,6 +22,18 @@ public final class Instance
   /** Bytes the engine itself says it holds for the model, for engines that can tell (Magnitude); null otherwise. */
   public volatile java.util.function.LongSupplier engineMemory;
 
+  /**
+   * Whether the engine still serves the model, for engines that can drop it while their process
+   * runs on (Magnitude); null otherwise. Asked by the reaper, which then sets {@link #dropped}.
+   */
+  public volatile java.util.function.BooleanSupplier engineServes;
+
+  /** The engine dropped the model although its process still runs: the instance is dead. */
+  public volatile boolean dropped;
+
+  /** Stopped by hand while it was still loading: the load is abandoned, not failed. */
+  public volatile boolean cancelled;
+
   private final ArrayDeque<String> recentOutput = new ArrayDeque<>();
 
   /** Engines whose model hemera must name their way, by port, for requests sent there. */
@@ -59,7 +71,7 @@ public final class Instance
 
   public boolean alive()
   {
-    return process.isAlive();
+    return process.isAlive() && !dropped;
   }
 
   public void touch()

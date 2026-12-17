@@ -84,11 +84,23 @@ public final class MagnitudeEngine
   /**
    * After /health answers: load the model and wait until it serves. {@code makeRoom} is handed the
    * model's name and the bytes the engine says loading takes.
+   * <p>
+   * The engine may hold at most {@link #ceilingMB} of memory; what does not fit stays on disk and is
+   * read as it is needed, so a model larger than that still loads, only slower.
    */
-  static void load(Instance instance, Map<String, Object> model, String file, long deadline,
-      BiConsumer<String, Long> makeRoom) throws Exception
+  static void load(Instance instance, Map<String, Object> engineCfg, Map<String, Object> model, String file,
+      long deadline, BiConsumer<String, Long> makeRoom) throws Exception
   {
     String base = "http://127.0.0.1:" + instance.port;
+    long ceiling = ceilingMB(engineCfg, model);
+    if (ceiling > 0)
+    {
+      Reply lim = send("PUT", base + "/api/v1/hardware/memory-limits",
+          Json.map("host", Json.map("maxBytes", ceiling << 20)));
+      if (lim.status / 100 != 2)
+        throw new HttpError(500, "magnitude refused a memory ceiling of " + ceiling + " MB for '"
+            + instance.name + "': " + errorOf(lim.body));
+    }
     String id = findModel(base, file, deadline);
     List<String> args = Json.strList(model, "args");
     String ctx = argAfter(args, "-c", "--ctx-size");
@@ -142,6 +154,36 @@ public final class MagnitudeEngine
     }
     instance.upstreamModel = id;
     instance.engineMemory = () -> allocated(base + "/api/v1/instances/" + engineInstance);
+    instance.engineServes = () -> serves(base, engineInstance);
+  }
+
+  /**
+   * False once the engine has let the model go while running on: it unloads it, for one, when its
+   * memory ceiling is lowered below what the model holds. True while it cannot be asked.
+   */
+  private static boolean serves(String base, String engineInstance)
+  {
+    try
+    {
+      for (Map<String, Object> i : Json.arrOfObj(get(base + "/api/v1/instances").get("instances")))
+        if (engineInstance.equals(Json.str(i, "id", "")))
+          return !List.of("Stopped", "Stopping").contains(Json.str(Json.obj(i.get("lifecycle")), "_tag", ""));
+      return false;
+    }
+    catch (Exception e)
+    {
+      return true;
+    }
+  }
+
+  /**
+   * The most memory, in MB, the engine may hold for this model: the model's {@code memoryMB}, else the
+   * engine's (30720 by default), 0 for no ceiling.
+   */
+  static long ceilingMB(Map<String, Object> engineCfg, Map<String, Object> model)
+  {
+    long m = Json.num(model, "memoryMB", 0);
+    return m > 0 ? m : Json.num(engineCfg, "memoryMB", 0);
   }
 
   /** The model id the engine gave the file, once it has looked through the folder. */
@@ -197,6 +239,8 @@ public final class MagnitudeEngine
 
   private static void pause(long deadline, Instance instance, long ms) throws InterruptedException
   {
+    if (instance.cancelled)
+      throw new HttpError(499, "loading '" + instance.name + "' was stopped");
     if (!instance.alive())
       throw new HttpError(500, "magnitude exited while loading '" + instance.name + "'. Recent output:\n"
           + String.join("\n", instance.recentOutput()));
