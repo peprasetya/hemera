@@ -126,7 +126,7 @@ public final class ThreeDApi
     Mesh m = find(content ? rest.substring(0, rest.length() - "/content".length()) : rest);
     if (!content)
     {
-      Router.sendJson(ex, 200, describe(m));
+      Router.sendJson(ex, 200, JobWait.describe(ex, () -> describe(m)));
       return;
     }
     if (m.output == null)

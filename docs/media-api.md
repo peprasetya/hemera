@@ -187,7 +187,7 @@ curl http://host:12434/v1/videos -H 'Content-Type: application/json' -d '{
 | Call | Purpose |
 |---|---|
 | `POST /v1/videos` | Start. JSON, or `multipart/form-data` with the images as files. |
-| `GET /v1/videos/{id}` | Status. |
+| `GET /v1/videos/{id}` | Status. Add `?wait=30` to wait for a change (see section 8). |
 | `GET /v1/videos/{id}/content` | The file (`video/mp4` from ComfyUI models). `409` until completed. |
 | `DELETE /v1/videos/{id}` | Cancel a running job, or forget a finished one. |
 | `GET /v1/videos` | All jobs hemera still remembers, newest first. |
@@ -215,7 +215,7 @@ same lifecycle, same status values — so one piece of client code can drive bot
 | Call | Purpose |
 |---|---|
 | `POST /v1/3d/generations` | Start. JSON, or `multipart/form-data` with the image as a file. |
-| `GET /v1/3d/generations/{id}` | Status. |
+| `GET /v1/3d/generations/{id}` | Status. Add `?wait=30` to wait for a change (see section 8). |
 | `GET /v1/3d/generations/{id}/content` | The mesh, `model/gltf-binary` (`.glb`). `409` until completed. |
 | `DELETE /v1/3d/generations/{id}` | Cancel a running job, or forget a finished one. |
 | `GET /v1/3d/generations` | All jobs hemera still remembers, newest first. |
@@ -497,8 +497,7 @@ async function generate(base, endpoint, form, onProgress) {
   let job = await (await fetch(base + endpoint, { method: "POST", body: form })).json();
   if (job.error) throw new Error(job.error);
   while (job.status === "queued" || job.status === "in_progress") {
-    await new Promise(r => setTimeout(r, 2000));
-    job = await (await fetch(`${base}${endpoint}/${job.id}`)).json();
+    job = await (await fetch(`${base}${endpoint}/${job.id}?wait=30`)).json();
     onProgress(job.status, job.progress);
   }
   if (job.status !== "completed") throw new Error(job.error ? job.error.message : job.status);
@@ -509,6 +508,12 @@ async function generate(base, endpoint, form, onProgress) {
 
 `endpoint` is the model's `hemera.endpoint`; `form` is a `FormData` with `model` plus the fields
 built from `hemera.parameters`.
+
+`?wait=N` makes the status read wait: hemera answers as soon as the job's `status` or `progress`
+changes, at once if the job has already finished, and otherwise after N seconds with the job as
+it is. N is at most 60; 0 or no `wait` answers at once. So the loop above needs no timer of its
+own, shows progress the moment it moves, and learns of the end without delay. Keep N below any
+proxy or client timeout between you and hemera (30 is safe). It works for video, 3D and motion.
 
 ## 9. Things worth knowing
 
@@ -554,7 +559,7 @@ the setup:
 | Call | Purpose |
 |---|---|
 | `POST /v1/motion/generations` | Start a clip (JSON). Answers at once with the job: `id`, `status`. |
-| `GET /v1/motion/generations/{id}` | `status`, `progress`, `error`. |
+| `GET /v1/motion/generations/{id}` | `status`, `progress`, `error`. Add `?wait=30` to wait for a change (see section 8). |
 | `GET /v1/motion/generations/{id}/content?format=json` | The motion: `json` (default), `glb` or `bvh`. `409` until completed. |
 | `DELETE /v1/motion/generations/{id}` | Cancel a clip being made, or drop a finished one. Nothing of it is kept afterwards. |
 | `GET /v1/motion/generations` | The clips still held, newest first. |

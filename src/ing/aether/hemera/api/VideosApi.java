@@ -280,7 +280,7 @@ public final class VideosApi
     Video v = find(content ? rest.substring(0, rest.length() - "/content".length()) : rest);
     if (!content)
     {
-      Router.sendJson(ex, 200, describe(v));
+      Router.sendJson(ex, 200, JobWait.describe(ex, () -> describe(v)));
       return;
     }
     if (v.data == null)

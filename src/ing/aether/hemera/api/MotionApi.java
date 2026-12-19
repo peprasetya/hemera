@@ -152,6 +152,9 @@ public final class MotionApi
       if (inst == null)
         continue;
       HttpResponse<byte[]> resp = call(inst, method, path + (query != null ? "?" + query : ""), null);
+      if ("GET".equals(method) && !path.endsWith("/content") && resp.statusCode() == 200
+          && Router.query(ex, "wait") != null)
+        resp = await(ex, inst, path, resp);
       if (resp.statusCode() == 404 && owner == null)
         continue;
       if (resp.statusCode() == 404 || ("DELETE".equals(method) && resp.statusCode() == 200))
@@ -213,6 +216,41 @@ public final class MotionApi
     {
       inst.endRequest();
     }
+  }
+
+  /**
+   * The waiting read ({@code ?wait=N}, see {@link JobWait}) for a clip: ask the engine again until
+   * the clip's status or progress changes, and pass on its latest answer.
+   */
+  private static HttpResponse<byte[]> await(HttpExchange ex, Instance inst, String path, HttpResponse<byte[]> first)
+      throws InterruptedException
+  {
+    Map<String, Object> gone = Map.of("status", "gone");
+    var last = new java.util.concurrent.atomic.AtomicReference<>(first);
+    boolean[] asked = { false };
+    JobWait.describe(ex, () -> {
+      if (asked[0])
+        try
+        {
+          last.set(call(inst, "GET", path, null));
+        }
+        catch (Exception e)
+        {
+          return gone;
+        }
+      asked[0] = true;
+      if (last.get().statusCode() != 200)
+        return gone;
+      try
+      {
+        return Json.parseObj(new String(last.get().body(), StandardCharsets.UTF_8));
+      }
+      catch (RuntimeException e)
+      {
+        return gone;
+      }
+    });
+    return last.get();
   }
 
   /** The engine's answer as it is: status, type, file name and body. */
