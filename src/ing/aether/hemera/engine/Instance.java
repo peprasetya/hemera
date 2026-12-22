@@ -98,6 +98,20 @@ public final class Instance
     touch();
   }
 
+  /** A request being served: closing it ends the request. */
+  public interface Serving extends AutoCloseable
+  {
+    @Override
+    void close();
+  }
+
+  /** {@link #beginRequest()} now and {@link #endRequest()} on close, for try-with-resources. */
+  public Serving serving()
+  {
+    beginRequest();
+    return this::endRequest;
+  }
+
   public boolean busy()
   {
     return busy.get() > 0;

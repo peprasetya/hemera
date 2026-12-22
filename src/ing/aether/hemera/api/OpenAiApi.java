@@ -129,18 +129,20 @@ public final class OpenAiApi
     }
     Instance inst = ensureLocal(name, raw);
     String url = "http://127.0.0.1:" + inst.port + "/v1/chat/completions";
-    if (Json.bool(body, "stream", false))
+    try (Instance.Serving serving = inst.serving())
     {
-      OutputStream os = Router.startStream(ex, "text/event-stream");
-      Streams.relaySseWithModel(Upstream.postStream(url, body, null), os, raw);
+      if (Json.bool(body, "stream", false))
+      {
+        OutputStream os = Router.startStream(ex, "text/event-stream");
+        Streams.relaySseWithModel(Upstream.postStream(url, body, null), os, raw);
+      }
+      else
+      {
+        Map<String, Object> resp = Upstream.postJson(url, body, null);
+        Streams.applyModel(resp, raw);
+        Router.sendJson(ex, 200, resp);
+      }
     }
-    else
-    {
-      Map<String, Object> resp = Upstream.postJson(url, body, null);
-      Streams.applyModel(resp, raw);
-      Router.sendJson(ex, 200, resp);
-    }
-    inst.touch();
   }
 
   private void passthrough(HttpExchange ex, String path) throws Exception
@@ -159,18 +161,20 @@ public final class OpenAiApi
     }
     Instance inst = ensureLocal(name, raw);
     String url = "http://127.0.0.1:" + inst.port + path;
-    if (Json.bool(body, "stream", false))
+    try (Instance.Serving serving = inst.serving())
     {
-      OutputStream os = Router.startStream(ex, "text/event-stream");
-      Streams.relaySseWithModel(Upstream.postStream(url, body, null), os, raw);
+      if (Json.bool(body, "stream", false))
+      {
+        OutputStream os = Router.startStream(ex, "text/event-stream");
+        Streams.relaySseWithModel(Upstream.postStream(url, body, null), os, raw);
+      }
+      else
+      {
+        Map<String, Object> resp = Upstream.postJson(url, body, null);
+        Streams.applyModel(resp, raw);
+        Router.sendJson(ex, 200, resp);
+      }
     }
-    else
-    {
-      Map<String, Object> resp = Upstream.postJson(url, body, null);
-      Streams.applyModel(resp, raw);
-      Router.sendJson(ex, 200, resp);
-    }
-    inst.touch();
   }
 
   private Instance ensureLocal(String name, String raw) throws Exception

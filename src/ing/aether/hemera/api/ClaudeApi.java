@@ -54,14 +54,16 @@ public final class ClaudeApi
 
     Map<String, Object> oBody = Dialects.anthropicToOpenai(body);
     String url = "http://127.0.0.1:" + inst.port + "/v1/chat/completions";
-    if (Json.bool(body, "stream", false))
+    try (Instance.Serving serving = inst.serving())
     {
-      OutputStream os = Router.startStream(ex, "text/event-stream");
-      Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.AnthropicSseSink(os, raw));
+      if (Json.bool(body, "stream", false))
+      {
+        OutputStream os = Router.startStream(ex, "text/event-stream");
+        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.AnthropicSseSink(os, raw));
+      }
+      else
+        Router.sendJson(ex, 200, Dialects.openaiRespToAnthropic(Upstream.postJson(url, oBody, null), raw));
     }
-    else
-      Router.sendJson(ex, 200, Dialects.openaiRespToAnthropic(Upstream.postJson(url, oBody, null), raw));
-    inst.touch();
   }
 
   /** Rough estimate (chars/4) — enough for clients that only need a ballpark. */

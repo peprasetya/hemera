@@ -294,15 +294,17 @@ public final class OllamaApi
     long startNs = System.nanoTime();
     Map<String, Object> oBody = Dialects.ollamaChatToOpenai(body);
     String url = "http://127.0.0.1:" + inst.port + "/v1/chat/completions";
-    if (Json.bool(body, "stream", true))
+    try (Instance.Serving serving = inst.serving())
     {
-      OutputStream os = Router.startStream(ex, "application/x-ndjson");
-      Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.OllamaChatSink(os, raw));
+      if (Json.bool(body, "stream", true))
+      {
+        OutputStream os = Router.startStream(ex, "application/x-ndjson");
+        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.OllamaChatSink(os, raw));
+      }
+      else
+        Router.sendJson(ex, 200,
+            Dialects.openaiRespToOllamaChat(Upstream.postJson(url, oBody, null), raw, startNs));
     }
-    else
-      Router.sendJson(ex, 200,
-          Dialects.openaiRespToOllamaChat(Upstream.postJson(url, oBody, null), raw, startNs));
-    inst.touch();
   }
 
   private void generate(HttpExchange ex) throws Exception
@@ -357,15 +359,17 @@ public final class OllamaApi
     }
     boolean multimodal = oBody.containsKey("messages");
     String url = "http://127.0.0.1:" + inst.port + (multimodal ? "/v1/chat/completions" : "/v1/completions");
-    if (Json.bool(body, "stream", true))
+    try (Instance.Serving serving = inst.serving())
     {
-      OutputStream os = Router.startStream(ex, "application/x-ndjson");
-      Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.OllamaGenerateSink(os, raw));
+      if (Json.bool(body, "stream", true))
+      {
+        OutputStream os = Router.startStream(ex, "application/x-ndjson");
+        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.OllamaGenerateSink(os, raw));
+      }
+      else
+        Router.sendJson(ex, 200,
+            Dialects.openaiRespToOllamaGenerate(Upstream.postJson(url, oBody, null), raw, startNs));
     }
-    else
-      Router.sendJson(ex, 200,
-          Dialects.openaiRespToOllamaGenerate(Upstream.postJson(url, oBody, null), raw, startNs));
-    inst.touch();
   }
 
   private void embed(HttpExchange ex, boolean modern) throws Exception
@@ -396,8 +400,10 @@ public final class OllamaApi
     {
       Map<String, Object> model = require(name, raw);
       Instance inst = im.ensure(model);
-      resp = Upstream.postJson("http://127.0.0.1:" + inst.port + "/v1/embeddings", oBody, null);
-      inst.touch();
+      try (Instance.Serving serving = inst.serving())
+      {
+        resp = Upstream.postJson("http://127.0.0.1:" + inst.port + "/v1/embeddings", oBody, null);
+      }
     }
     List<Object> embeddings = new ArrayList<>();
     for (Map<String, Object> d : Json.arrOfObj(resp.get("data")))
