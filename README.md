@@ -209,6 +209,10 @@ model (lowered under a loaded model, Magnitude drops the model, and hemera stops
 notices). Without a ceiling Magnitude can take far more GPU memory while loading than its plan says,
 enough to exhaust the amdgpu driver.
 
+hemera's `keepAliveSeconds` decides when a Magnitude model is unloaded, as for any other model:
+hemera turns off the engine's own idle unloading, which would otherwise drop the model after an
+hour without requests.
+
 It serves chat only: `/v1/chat/completions`, ollama's `/api/chat`, and `/api/generate` (a prompt
 is sent as one user message). It runs only the model architectures Magnitude supports.
 

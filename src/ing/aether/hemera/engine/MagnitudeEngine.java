@@ -77,7 +77,10 @@ public final class MagnitudeEngine
         "--installation", installation.toString(),
         "--model-store", store.toString(),
         "--cache-root", cache.toString(),
-        "--local-models-config", conf.toString()));
+        "--local-models-config", conf.toString(),
+        // hemera's keepAliveSeconds decides when the model goes; the engine's own idle clock
+        // (60 minutes by default) would drop it regardless, and hemera would then stop the engine
+        "--model-idle-timeout-minutes", "never"));
     return cmd;
   }
 
