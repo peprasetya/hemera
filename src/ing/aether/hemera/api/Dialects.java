@@ -28,6 +28,9 @@ public final class Dialects
     Map<String, Object> out = Json.map();
     out.put("model", Json.str(body, "model", ""));
     List<Object> messages = new ArrayList<>();
+    // ollama's results name the tool, not the call, and its calls may have no id: both get one here
+    List<String[]> open = new ArrayList<>(); // id, tool name
+    int calls = 0;
     for (Map<String, Object> msg : Json.arrOfObj(body.get("messages")))
     {
       String role = Json.str(msg, "role", "user");
@@ -38,7 +41,8 @@ public final class Dialects
       if ("tool".equals(role))
       {
         messages.add(Json.map("role", "tool",
-            "tool_call_id", Json.str(msg, "tool_call_id", Json.str(msg, "tool_name", "call_0")),
+            "tool_call_id", answered(open, Json.str(msg, "tool_call_id", ""),
+                Json.str(msg, "tool_name", Json.str(msg, "name", ""))),
             "content", content));
         continue;
       }
@@ -52,12 +56,16 @@ public final class Dialects
       if (!toolCalls.isEmpty())
       {
         List<Object> tcs = new ArrayList<>();
-        int i = 0;
+        open.clear();
         for (Map<String, Object> tc : toolCalls)
         {
           Map<String, Object> fn = Json.obj(tc.get("function"));
+          String id = Json.str(tc, "id", "");
+          if (id.isEmpty())
+            id = "call_" + calls++;
+          open.add(new String[] { id, Json.str(fn, "name", "") });
           Object args = fn.get("arguments");
-          tcs.add(Json.map("id", Json.str(tc, "id", "call_" + i++), "type", "function",
+          tcs.add(Json.map("id", id, "type", "function",
               "function", Json.map("name", Json.str(fn, "name", ""),
                   "arguments", args instanceof String s ? s : Json.write(args))));
         }
@@ -80,10 +88,33 @@ public final class Dialects
       out.put("stop", options.get("stop"));
     if (body.get("tools") != null)
       out.put("tools", body.get("tools"));
-    if (body.get("format") != null && "json".equals(body.get("format")))
-      out.put("response_format", Json.map("type", "json_object"));
+    format(body.get("format"), out);
     think(body.get("think"), out);
     return out;
+  }
+
+  /** The call a tool result belongs to: the one it names, else the first unanswered one of that tool. */
+  private static String answered(List<String[]> open, String id, String tool)
+  {
+    for (String[] call : open)
+      if (id.isEmpty() ? call[1].equals(tool) : call[0].equals(id))
+      {
+        open.remove(call);
+        return call[0];
+      }
+    if (!id.isEmpty())
+      return id;
+    return open.isEmpty() ? "call_0" : open.remove(0)[0];
+  }
+
+  /** Ollama's "format": the word json, or the JSON schema the answer must follow. */
+  static void format(Object format, Map<String, Object> out)
+  {
+    if ("json".equals(format))
+      out.put("response_format", Json.map("type", "json_object"));
+    else if (format instanceof Map<?, ?> schema && !schema.isEmpty())
+      out.put("response_format", Json.map("type", "json_schema",
+          "json_schema", Json.map("name", "answer", "schema", schema)));
   }
 
   /**
@@ -115,9 +146,17 @@ public final class Dialects
       // /v1/completions is plain-text only; a media-bearing generate has to go through
       // the chat-completions endpoint instead, same as /api/chat does.
       out.put("messages", List.of(Json.map("role", "user", "content", mediaParts(prompt, images))));
+      format(body.get("format"), out);
     }
     else
+    {
       out.put("prompt", prompt);
+      // llama-server's completions take the schema as it is; an empty one is any JSON
+      if ("json".equals(body.get("format")))
+        out.put("json_schema", Json.map());
+      else if (body.get("format") instanceof Map<?, ?> schema && !schema.isEmpty())
+        out.put("json_schema", schema);
+    }
     boolean stream = Json.bool(body, "stream", true);
     out.put("stream", stream);
     if (stream)
@@ -309,19 +348,25 @@ public final class Dialects
             parts.add(Json.map("type", "text", "text", Json.str(block, "text", "")));
           }
           case "image" -> {
-            Map<String, Object> source = Json.obj(block.get("source"));
-            String mediaType = Json.str(source, "media_type", "image/jpeg");
-            String data = Json.str(source, "data", "");
-            parts.add(Json.map("type", "image_url",
-                "image_url", Json.map("url", "data:" + mediaType + ";base64," + data)));
+            parts.add(openaiImage(block));
           }
           case "tool_use" -> toolCalls.add(Json.map(
               "id", Json.str(block, "id", "call_0"), "type", "function",
               "function", Json.map("name", Json.str(block, "name", ""),
                   "arguments", Json.write(Json.obj(block.get("input"))))));
-          case "tool_result" -> messages.add(Json.map("role", "tool",
-              "tool_call_id", Json.str(block, "tool_use_id", "call_0"),
-              "content", anthropicContentToText(block.get("content"))));
+          case "tool_result" -> {
+            // a tool message is text only: pictures follow in the user message after it
+            String result = anthropicContentToText(block.get("content"));
+            for (Map<String, Object> b : Json.arrOfObj(block.get("content")))
+              if ("image".equals(Json.str(b, "type", "")))
+              {
+                if (result.isEmpty())
+                  result = "(a picture, in the next message)";
+                parts.add(openaiImage(b));
+              }
+            messages.add(Json.map("role", "tool",
+                "tool_call_id", Json.str(block, "tool_use_id", "call_0"), "content", result));
+          }
           default -> {
             // thinking / document / unsupported block types: fold any text in
             if (block.get("text") instanceof String t)
@@ -387,6 +432,15 @@ public final class Dialects
       }
     }
     return out;
+  }
+
+  /** An Anthropic image block, inline or by address, as OpenAI's. */
+  private static Map<String, Object> openaiImage(Map<String, Object> block)
+  {
+    Map<String, Object> source = Json.obj(block.get("source"));
+    String url = "url".equals(Json.str(source, "type", "")) ? Json.str(source, "url", "")
+        : "data:" + Json.str(source, "media_type", "image/jpeg") + ";base64," + Json.str(source, "data", "");
+    return Json.map("type", "image_url", "image_url", Json.map("url", url));
   }
 
   /** Anthropic content (string or list of blocks) -> plain text. */
@@ -483,7 +537,7 @@ public final class Dialects
         case "tool" -> messages.add(Json.map("role", "user", "content", List.of(Json.map(
             "type", "tool_result",
             "tool_use_id", Json.str(msg, "tool_call_id", "call_0"),
-            "content", openaiContentToText(content)))));
+            "content", content instanceof List ? anthropicBlocks(content) : openaiContentToText(content)))));
         case "assistant" -> {
           List<Object> blocks = new ArrayList<>();
           String text = openaiContentToText(content);
@@ -509,33 +563,15 @@ public final class Dialects
             messages.add(Json.map("role", "assistant", "content", blocks));
         }
         default -> {
-          List<Object> blocks = new ArrayList<>();
-          if (content instanceof List)
-          {
-            for (Map<String, Object> part : Json.arrOfObj(content))
-            {
-              String type = Json.str(part, "type", "");
-              if ("text".equals(type))
-                blocks.add(Json.map("type", "text", "text", Json.str(part, "text", "")));
-              else if ("image_url".equals(type))
-              {
-                String url = Json.str(Json.obj(part.get("image_url")), "url", "");
-                Map<String, Object> src = dataUriToAnthropicSource(url);
-                if (src != null)
-                  blocks.add(Json.map("type", "image", "source", src));
-              }
-            }
-          }
-          else
-            blocks.add(Json.map("type", "text", "text", openaiContentToText(content)));
-          messages.add(Json.map("role", "user", "content", blocks));
+          messages.add(Json.map("role", "user", "content", content instanceof List ? anthropicBlocks(content)
+              : List.of(Json.map("type", "text", "text", openaiContentToText(content)))));
         }
       }
     }
     if (!system.isEmpty())
       out.put("system", system.toString().trim());
     out.put("messages", messages);
-    out.put("max_tokens", Json.num(body, "max_tokens", 4096));
+    out.put("max_tokens", Json.num(body, "max_completion_tokens", Json.num(body, "max_tokens", 4096)));
     if (body.get("temperature") instanceof Number n)
       out.put("temperature", n);
     if (body.get("top_p") instanceof Number n)
@@ -556,12 +592,60 @@ public final class Dialects
                 : Json.map("type", "object", "properties", Json.map())));
       }
       out.put("tools", outTools);
+      Map<String, Object> choice = anthropicToolChoice(body.get("tool_choice"));
+      if (Boolean.FALSE.equals(body.get("parallel_tool_calls")))
+      {
+        if (choice == null)
+          choice = Json.map("type", "auto");
+        if (!"none".equals(choice.get("type")))
+          choice.put("disable_parallel_tool_use", true);
+      }
+      if (choice != null)
+        out.put("tool_choice", choice);
     }
+    Map<String, Object> format = Json.obj(body.get("response_format"));
+    Object schema = Json.obj(format.get("json_schema")).get("schema");
+    if ("json_schema".equals(Json.str(format, "type", "")) && schema != null)
+      out.put("output_config", Json.map("format", Json.map("type", "json_schema", "schema", schema)));
     return out;
   }
 
-  private static Map<String, Object> dataUriToAnthropicSource(String url)
+  private static Map<String, Object> anthropicToolChoice(Object choice)
   {
+    if (choice instanceof String word)
+      return switch (word)
+      {
+        case "required" -> Json.map("type", "any");
+        case "auto", "none" -> Json.map("type", word);
+        default -> null;
+      };
+    String name = Json.str(Json.obj(Json.obj(choice).get("function")), "name", "");
+    return name.isEmpty() ? null : Json.map("type", "tool", "name", name);
+  }
+
+  /** OpenAI content parts (text and pictures) as Anthropic blocks. */
+  private static List<Object> anthropicBlocks(Object content)
+  {
+    List<Object> blocks = new ArrayList<>();
+    for (Map<String, Object> part : Json.arrOfObj(content))
+    {
+      String type = Json.str(part, "type", "");
+      if ("text".equals(type))
+        blocks.add(Json.map("type", "text", "text", Json.str(part, "text", "")));
+      else if ("image_url".equals(type))
+      {
+        Map<String, Object> src = anthropicSource(Json.str(Json.obj(part.get("image_url")), "url", ""));
+        if (src != null)
+          blocks.add(Json.map("type", "image", "source", src));
+      }
+    }
+    return blocks;
+  }
+
+  private static Map<String, Object> anthropicSource(String url)
+  {
+    if (url.startsWith("http://") || url.startsWith("https://"))
+      return Json.map("type", "url", "url", url);
     if (!url.startsWith("data:"))
       return null;
     int semi = url.indexOf(';');

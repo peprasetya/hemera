@@ -31,10 +31,49 @@ public final class WebSocket implements Closeable
   private final OutputStream out;
   private volatile boolean closed;
 
-  private WebSocket(InputStream in, OutputStream out)
+  private final java.util.concurrent.locks.ReentrantLock sending = new java.util.concurrent.locks.ReentrantLock();
+  private volatile long heard = System.nanoTime();
+
+  private static final long PING_MS = 30_000;
+  private static final long SILENT_MS = 100_000;
+
+  private WebSocket(InputStream in, OutputStream out, java.nio.channels.Channel connection)
   {
     this.in = in;
     this.out = out;
+    // A peer that loses its network or goes to sleep never says goodbye, and the session would
+    // hold its model for ever: ping it, and drop the connection once it stops answering.
+    Thread.ofVirtual().name("websocket-ping").start(() -> {
+      try
+      {
+        while (!closed)
+        {
+          Thread.sleep(PING_MS);
+          if (closed)
+            return;
+          if ((System.nanoTime() - heard) / 1_000_000 > SILENT_MS)
+          {
+            closed = true;
+            if (connection != null)
+              connection.close();
+            return;
+          }
+          if (sending.tryLock()) // a send that is stuck must not keep the check above from running
+            try
+            {
+              send(0x9, new byte[0]);
+            }
+            finally
+            {
+              sending.unlock();
+            }
+        }
+      }
+      catch (InterruptedException | IOException e)
+      {
+        // the reading side finds out by itself
+      }
+    });
   }
 
   /** True when the request asks to become a WebSocket. */
@@ -56,11 +95,13 @@ public final class WebSocket implements Closeable
       throw new HttpError(400, "expected a WebSocket upgrade request");
     InputStream in;
     OutputStream out;
+    java.nio.channels.Channel connection;
     try
     {
       Object impl = field(ex, "impl");
       in = (InputStream) field(impl, "ris");
       out = (OutputStream) field(impl, "ros");
+      connection = field(field(impl, "connection"), "chan") instanceof java.nio.channels.Channel c ? c : null;
     }
     catch (ReflectiveOperationException | RuntimeException e)
     {
@@ -85,7 +126,7 @@ public final class WebSocket implements Closeable
       resp.append("Sec-WebSocket-Protocol: ").append(protocol).append("\r\n");
     out.write(resp.append("\r\n").toString().getBytes(StandardCharsets.US_ASCII));
     out.flush();
-    return new WebSocket(in, out);
+    return new WebSocket(in, out, connection);
   }
 
   private static String chooseProtocol(String offered, String[] preferred)
@@ -140,6 +181,7 @@ public final class WebSocket implements Closeable
       int b1 = in.read();
       if (b0 < 0 || b1 < 0)
         return null;
+      heard = System.nanoTime();
       boolean fin = (b0 & 0x80) != 0;
       int op = b0 & 0x0f;
       long len = b1 & 0x7f;
@@ -204,7 +246,20 @@ public final class WebSocket implements Closeable
   }
 
   /** Frames from several threads must not interleave, so sending is one frame at a time. */
-  private synchronized void send(int op, byte[] payload) throws IOException
+  private void send(int op, byte[] payload) throws IOException
+  {
+    sending.lock();
+    try
+    {
+      frame(op, payload);
+    }
+    finally
+    {
+      sending.unlock();
+    }
+  }
+
+  private void frame(int op, byte[] payload) throws IOException
   {
     if (closed)
       throw new IOException("WebSocket is closed");

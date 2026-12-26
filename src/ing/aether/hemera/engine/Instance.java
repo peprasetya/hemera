@@ -34,6 +34,9 @@ public final class Instance
   /** Stopped by hand while it was still loading: the load is abandoned, not failed. */
   public volatile boolean cancelled;
 
+  /** Asked to unload while it was answering: it goes once it is idle. */
+  public volatile boolean unloadWhenIdle;
+
   private final ArrayDeque<String> recentOutput = new ArrayDeque<>();
 
   /** Engines whose model hemera must name their way, by port, for requests sent there. */

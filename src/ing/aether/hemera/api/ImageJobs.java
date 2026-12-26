@@ -5,7 +5,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import ing.aether.hemera.Log;
@@ -67,7 +66,46 @@ final class ImageJobs
 
   private final InstanceManager im;
   private final Map<String, Job> jobs = new ConcurrentHashMap<>();
-  private final Map<String, Semaphore> gates = new ConcurrentHashMap<>();
+  private final Map<String, Line> lines = new ConcurrentHashMap<>();
+
+  /** The jobs of one model, first come first served; the one in front runs. */
+  private static final class Line
+  {
+    final java.util.ArrayDeque<Job> jobs = new java.util.ArrayDeque<>();
+    final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+    final java.util.concurrent.locks.Condition moved = lock.newCondition();
+
+    void join(Job job)
+    {
+      lock.lock();
+      jobs.addLast(job);
+      lock.unlock();
+    }
+
+    /** Waits a while for the job's turn. */
+    boolean inFront(Job job, long ms) throws InterruptedException
+    {
+      lock.lock();
+      try
+      {
+        if (jobs.peekFirst() != job)
+          moved.await(ms, TimeUnit.MILLISECONDS);
+        return jobs.peekFirst() == job;
+      }
+      finally
+      {
+        lock.unlock();
+      }
+    }
+
+    void leave(Job job)
+    {
+      lock.lock();
+      jobs.remove(job);
+      moved.signalAll();
+      lock.unlock();
+    }
+  }
 
   ImageJobs(InstanceManager im)
   {
@@ -90,12 +128,12 @@ final class ImageJobs
   /** Wait for the model's turn, then run. Throws a "cancelled" HttpError if cancelled first. */
   Map<String, Object> run(Job job, Work work) throws Exception
   {
-    Semaphore gate = gates.computeIfAbsent(job.model, k -> new Semaphore(1, true));
-    boolean acquired = false;
+    Line line = lines.computeIfAbsent(job.model, k -> new Line());
+    line.join(job);
     try
     {
       // Polled rather than blocking, so a job cancelled while it is still queued leaves at once.
-      while (!(acquired = gate.tryAcquire(500, TimeUnit.MILLISECONDS)))
+      while (!line.inFront(job, 500))
         if (job.isCancelled())
           throw cancelledError(job);
       synchronized (job)
@@ -124,8 +162,7 @@ final class ImageJobs
       {
         job.running = false;
       }
-      if (acquired)
-        gate.release();
+      line.leave(job);
       jobs.remove(job.id, job);
     }
   }

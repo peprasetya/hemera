@@ -11,9 +11,14 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 
 import ing.aether.hemera.Log;
+import ing.aether.hemera.http.HangUp;
 import ing.aether.hemera.http.HttpError;
 import ing.aether.hemera.json.Json;
 
@@ -21,7 +26,8 @@ import ing.aether.hemera.json.Json;
 public final class Upstream
 {
   private static final HttpClient HC = HttpClient.newBuilder()
-      .followRedirects(HttpClient.Redirect.ALWAYS)
+      // a redirect would carry a provider's key to whichever host it names
+      .followRedirects(HttpClient.Redirect.NEVER)
       .connectTimeout(Duration.ofSeconds(30))
       .build();
 
@@ -64,21 +70,85 @@ public final class Upstream
     }
   }
 
-  /** POST returning the raw body stream (for SSE relays). Throws HttpError on non-2xx. */
-  public static InputStream postStream(String url, Map<String, Object> body, Map<String, String> headers)
-      throws IOException, InterruptedException
+  /** POST whose answer is read as it comes; the caller watches both ends (see Streams.serve). */
+  static CompletableFuture<HttpResponse<InputStream>> openStream(String url, Map<String, Object> body,
+      Map<String, String> headers)
   {
     if (Log.traceOn())
       Log.trace("upstream", "POST " + url + " " + abbrev(Json.write(body)));
+    return HC.sendAsync(request(url, body, headers).build(), HttpResponse.BodyHandlers.ofInputStream());
+  }
+
+  /** POST returning the raw body stream. Throws HttpError on non-2xx. */
+  public static InputStream postStream(String url, Map<String, Object> body, Map<String, String> headers)
+      throws IOException, InterruptedException
+  {
     HttpResponse<InputStream> resp = HC.send(request(url, body, headers).build(),
         HttpResponse.BodyHandlers.ofInputStream());
     if (resp.statusCode() / 100 != 2)
-    {
-      String err = new String(resp.body().readAllBytes(), StandardCharsets.UTF_8);
-      throw new HttpError(resp.statusCode() >= 500 ? 502 : resp.statusCode(),
-          "upstream " + url + " returned " + resp.statusCode() + ": " + abbrev(err));
-    }
+      throw refusal(url, resp, new String(resp.body().readAllBytes(), StandardCharsets.UTF_8));
     return resp.body();
+  }
+
+  /** What a non-2xx answer means for hemera's own client; null when the answer is fine. */
+  static HttpError refusal(String url, HttpResponse<?> resp, String body)
+  {
+    int status = resp.statusCode();
+    if (status / 100 == 2)
+      return null;
+    if (status / 100 == 3)
+      return new HttpError(502, "upstream " + url + " redirects to "
+          + resp.headers().firstValue("Location").orElse("another address") + " — use that as the baseUrl");
+    return new HttpError(status >= 500 ? 502 : status, "upstream " + url + " returned " + status + ": " + abbrev(body));
+  }
+
+  /** {@link #postJson(String, Map, Map)}, given up (which stops the engine) when the client hangs up. */
+  public static Map<String, Object> postJson(String url, Map<String, Object> body, Map<String, String> headers,
+      HangUp client) throws IOException, InterruptedException
+  {
+    if (Log.traceOn())
+      Log.trace("upstream", "POST " + url + " " + abbrev(Json.write(body)));
+    CompletableFuture<HttpResponse<String>> pending =
+        HC.sendAsync(request(url, body, headers).build(), HttpResponse.BodyHandlers.ofString());
+    HttpResponse<String> resp = await(pending, client, Long.MAX_VALUE);
+    HttpError refused = refusal(url, resp, resp.body());
+    if (refused != null)
+      throw refused;
+    if (Log.traceOn())
+      Log.trace("upstream", "response: " + abbrev(resp.body()));
+    return Json.parseObj(resp.body());
+  }
+
+  /** The answer, or null when it takes longer than {@code ms}; a client that hangs up ends the request. */
+  static <T> T await(CompletableFuture<T> pending, HangUp client, long ms) throws IOException, InterruptedException
+  {
+    long since = System.currentTimeMillis();
+    while (true)
+      try
+      {
+        return pending.get(Math.min(500, ms), TimeUnit.MILLISECONDS);
+      }
+      catch (TimeoutException e)
+      {
+        if (client.gone())
+        {
+          pending.cancel(true);
+          throw new HttpError(499, "the client hung up");
+        }
+        if (System.currentTimeMillis() - since >= ms)
+          return null;
+      }
+      catch (ExecutionException e)
+      {
+        if (e.getCause() instanceof IOException io)
+          throw io;
+        throw new IOException(e.getCause());
+      }
+      catch (InterruptedException e)
+      {
+        pending.cancel(true);
+        throw e;
+      }
   }
 
   /** POST returning parsed JSON. Throws HttpError on non-2xx. */
@@ -88,9 +158,9 @@ public final class Upstream
     if (Log.traceOn())
       Log.trace("upstream", "POST " + url + " " + abbrev(Json.write(body)));
     HttpResponse<String> resp = HC.send(request(url, body, headers).build(), HttpResponse.BodyHandlers.ofString());
-    if (resp.statusCode() / 100 != 2)
-      throw new HttpError(resp.statusCode() >= 500 ? 502 : resp.statusCode(),
-          "upstream " + url + " returned " + resp.statusCode() + ": " + abbrev(resp.body()));
+    HttpError refused = refusal(url, resp, resp.body());
+    if (refused != null)
+      throw refused;
     if (Log.traceOn())
       Log.trace("upstream", "response: " + abbrev(resp.body()));
     return Json.parseObj(resp.body());
@@ -101,9 +171,9 @@ public final class Upstream
   {
     HttpRequest req = HttpRequest.newBuilder().uri(URI.create(url)).timeout(Duration.ofMinutes(2)).GET().build();
     HttpResponse<String> resp = HC.send(req, HttpResponse.BodyHandlers.ofString());
-    if (resp.statusCode() / 100 != 2)
-      throw new HttpError(resp.statusCode() >= 500 ? 502 : resp.statusCode(),
-          "upstream " + url + " returned " + resp.statusCode() + ": " + abbrev(resp.body()));
+    HttpError refused = refusal(url, resp, resp.body());
+    if (refused != null)
+      throw refused;
     return Json.parseObj(resp.body());
   }
 
@@ -120,9 +190,9 @@ public final class Upstream
         .POST(HttpRequest.BodyPublishers.ofByteArray(body))
         .build();
     HttpResponse<String> resp = HC.send(req, HttpResponse.BodyHandlers.ofString());
-    if (resp.statusCode() / 100 != 2)
-      throw new HttpError(resp.statusCode() >= 500 ? 502 : resp.statusCode(),
-          "upstream " + url + " returned " + resp.statusCode() + ": " + abbrev(resp.body()));
+    HttpError refused = refusal(url, resp, resp.body());
+    if (refused != null)
+      throw refused;
     return Json.parseObj(resp.body());
   }
 
@@ -147,10 +217,9 @@ public final class Upstream
         .POST(HttpRequest.BodyPublishers.ofByteArray(body))
         .build();
     HttpResponse<byte[]> resp = HC.send(req, HttpResponse.BodyHandlers.ofByteArray());
-    if (resp.statusCode() / 100 != 2)
-      throw new HttpError(resp.statusCode() >= 500 ? 502 : resp.statusCode(),
-          "upstream " + url + " returned " + resp.statusCode() + ": "
-              + abbrev(new String(resp.body(), StandardCharsets.UTF_8)));
+    HttpError refused = refusal(url, resp, new String(resp.body(), StandardCharsets.UTF_8));
+    if (refused != null)
+      throw refused;
     return new Raw(resp.headers().firstValue("Content-Type").orElse("application/octet-stream"), resp.body());
   }
 
@@ -160,10 +229,9 @@ public final class Upstream
     if (Log.traceOn())
       Log.trace("upstream", "POST " + url + " " + abbrev(Json.write(body)));
     HttpResponse<byte[]> resp = HC.send(request(url, body, null).build(), HttpResponse.BodyHandlers.ofByteArray());
-    if (resp.statusCode() / 100 != 2)
-      throw new HttpError(resp.statusCode() >= 500 ? 502 : resp.statusCode(),
-          "upstream " + url + " returned " + resp.statusCode() + ": "
-              + abbrev(new String(resp.body(), StandardCharsets.UTF_8)));
+    HttpError refused = refusal(url, resp, new String(resp.body(), StandardCharsets.UTF_8));
+    if (refused != null)
+      throw refused;
     return new Raw(resp.headers().firstValue("Content-Type").orElse("application/octet-stream"), resp.body());
   }
 

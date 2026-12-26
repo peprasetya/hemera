@@ -8,12 +8,16 @@ import java.util.Map;
 /**
  * Minimal JSON parser/writer, zero dependencies.
  * Objects -> LinkedHashMap&lt;String,Object&gt;, arrays -> ArrayList&lt;Object&gt;,
- * numbers -> Long (integral) or Double, plus String, Boolean, null.
+ * numbers -> Long (integral) or Double (BigInteger or BigDecimal where those cannot hold it), plus String, Boolean, null.
  */
 public final class Json
 {
   private final String src;
   private int pos;
+  private int depth;
+
+  /** Deeper than anything sensible, shallower than what overflows the stack. */
+  private static final int MAX_DEPTH = 1000;
 
   private Json(String src)
   {
@@ -49,8 +53,13 @@ public final class Json
     char c = src.charAt(pos);
     switch (c)
     {
-      case '{': return object();
-      case '[': return array();
+      case '{':
+      case '[':
+        if (++depth > MAX_DEPTH)
+          throw err("JSON nested deeper than " + MAX_DEPTH);
+        Object nested = c == '{' ? object() : array();
+        depth--;
+        return nested;
       case '"': return string();
       case 't': expect("true"); return Boolean.TRUE;
       case 'f': expect("false"); return Boolean.FALSE;
@@ -116,6 +125,8 @@ public final class Json
         return sb.toString();
       if (c == '\\')
       {
+        if (pos >= src.length())
+          throw err("Unterminated string");
         char e = src.charAt(pos++);
         switch (e)
         {
@@ -128,6 +139,8 @@ public final class Json
           case 'r': sb.append('\r'); break;
           case 't': sb.append('\t'); break;
           case 'u':
+            if (pos + 4 > src.length() || !src.substring(pos, pos + 4).matches("[0-9a-fA-F]{4}"))
+              throw err("Bad \\u escape");
             sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
             pos += 4;
             break;
@@ -155,11 +168,21 @@ public final class Json
       throw err("Invalid number");
     try
     {
-      return dbl ? (Object) Double.parseDouble(s) : (Object) Long.parseLong(s);
+      if (!dbl)
+        return Long.parseLong(s);
+      Double d = Double.valueOf(s);
+      return d.isInfinite() ? (Object) new java.math.BigDecimal(s) : d;
     }
     catch (NumberFormatException e)
     {
-      return Double.parseDouble(s);
+      try
+      {
+        return new java.math.BigInteger(s);
+      }
+      catch (NumberFormatException e2)
+      {
+        throw err("Invalid number");
+      }
     }
   }
 

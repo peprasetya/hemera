@@ -62,6 +62,19 @@ public final class ThreeDApi
     this.jobs = jobs;
     this.comfy = comfy;
     router.add("POST", BASE, this::create);
+    Thread.ofVirtual().name("3d-purge").start(() -> {
+      try
+      {
+        while (true)
+        {
+          Thread.sleep(5 * 60_000);
+          purge();
+        }
+      }
+      catch (InterruptedException ignored)
+      {
+      }
+    });
     router.add("GET", BASE, ex -> Router.sendJson(ex, 200, Json.map("object", "list", "data", list())));
     router.addPrefix("GET", BASE + "/", this::get);
     router.addPrefix("DELETE", BASE + "/", this::delete);
@@ -189,7 +202,7 @@ public final class ThreeDApi
   }
 
   /** Forget finished jobs that are old, or beyond the most recent few; the files stay in ComfyUI. */
-  private void purge()
+  private synchronized void purge()
   {
     long cutoff = System.currentTimeMillis() / 1000 - KEEP_FINISHED_SECONDS;
     List<Mesh> finished = new ArrayList<>();

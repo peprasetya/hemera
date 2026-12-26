@@ -1,6 +1,5 @@
 package ing.aether.hemera.api;
 
-import java.io.OutputStream;
 import java.util.Map;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -8,6 +7,7 @@ import com.sun.net.httpserver.HttpExchange;
 import ing.aether.hemera.config.Config;
 import ing.aether.hemera.engine.Instance;
 import ing.aether.hemera.engine.InstanceManager;
+import ing.aether.hemera.http.HangUp;
 import ing.aether.hemera.http.HttpError;
 import ing.aether.hemera.http.Router;
 import ing.aether.hemera.json.Json;
@@ -58,11 +58,11 @@ public final class ClaudeApi
     {
       if (Json.bool(body, "stream", false))
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.AnthropicSseSink(os, raw));
+        Streams.serve(ex, Streams.Dialect.ANTHROPIC, url, oBody, null,
+            (is, os) -> Streams.pumpOpenAiSse(is, new Streams.AnthropicSseSink(os, raw)));
       }
       else
-        Router.sendJson(ex, 200, Dialects.openaiRespToAnthropic(Upstream.postJson(url, oBody, null), raw));
+        Router.sendJson(ex, 200, Dialects.openaiRespToAnthropic(Upstream.postJson(url, oBody, null, HangUp.watch(ex)), raw));
     }
   }
 

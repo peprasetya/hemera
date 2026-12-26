@@ -1,6 +1,5 @@
 package ing.aether.hemera.api;
 
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -11,6 +10,7 @@ import ing.aether.hemera.comfy.ComfyBridge;
 import ing.aether.hemera.config.Config;
 import ing.aether.hemera.engine.Instance;
 import ing.aether.hemera.engine.InstanceManager;
+import ing.aether.hemera.http.HangUp;
 import ing.aether.hemera.http.HttpError;
 import ing.aether.hemera.http.Router;
 import ing.aether.hemera.json.Json;
@@ -133,12 +133,12 @@ public final class OpenAiApi
     {
       if (Json.bool(body, "stream", false))
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.relaySseWithModel(Upstream.postStream(url, body, null), os, raw);
+        Streams.serve(ex, Streams.Dialect.OPENAI, url, body, null,
+            (is, os) -> Streams.relaySseWithModel(is, os, raw, Streams.Dialect.OPENAI));
       }
       else
       {
-        Map<String, Object> resp = Upstream.postJson(url, body, null);
+        Map<String, Object> resp = Upstream.postJson(url, body, null, HangUp.watch(ex));
         Streams.applyModel(resp, raw);
         Router.sendJson(ex, 200, resp);
       }
@@ -165,12 +165,12 @@ public final class OpenAiApi
     {
       if (Json.bool(body, "stream", false))
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.relaySseWithModel(Upstream.postStream(url, body, null), os, raw);
+        Streams.serve(ex, Streams.Dialect.OPENAI, url, body, null,
+            (is, os) -> Streams.relaySseWithModel(is, os, raw, Streams.Dialect.OPENAI));
       }
       else
       {
-        Map<String, Object> resp = Upstream.postJson(url, body, null);
+        Map<String, Object> resp = Upstream.postJson(url, body, null, HangUp.watch(ex));
         Streams.applyModel(resp, raw);
         Router.sendJson(ex, 200, resp);
       }

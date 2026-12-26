@@ -79,6 +79,7 @@ public final class AudioApi
     }
     if (audio == null)
       throw new HttpError(400, "missing 'file' — the recording to transcribe");
+    SpeechApi.requireRecording(audio.data());
     if (raw == null || raw.isEmpty())
       throw new HttpError(400, "missing 'model'");
 

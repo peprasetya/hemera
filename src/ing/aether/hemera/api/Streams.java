@@ -4,13 +4,20 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+
+import com.sun.net.httpserver.HttpExchange;
 
 import ing.aether.hemera.Log;
+import ing.aether.hemera.http.HangUp;
+import ing.aether.hemera.http.HttpError;
 import ing.aether.hemera.http.Router;
 import ing.aether.hemera.json.Json;
 
@@ -26,7 +33,196 @@ public final class Streams
     void chunk(Map<String, Object> openaiChunk) throws IOException;
 
     void done() throws IOException;
+
+    /** The answer broke off: say so, instead of ending as if it were whole. */
+    void error(String message) throws IOException;
   }
+
+  /** How a client's API spells a stream, and an error in the middle of one. */
+  public enum Dialect
+  {
+    OPENAI("text/event-stream"), OLLAMA("application/x-ndjson"), ANTHROPIC("text/event-stream");
+
+    final String contentType;
+
+    Dialect(String contentType)
+    {
+      this.contentType = contentType;
+    }
+
+    void error(OutputStream os, String message) throws IOException
+    {
+      switch (this)
+      {
+        case OPENAI -> Router.sse(os, null, Json.map("error",
+            Json.map("message", message, "type", "server_error", "code", null)));
+        case OLLAMA -> Router.ndjson(os, Json.map("error", message));
+        case ANTHROPIC -> Router.sse(os, "error", Json.map("type", "error",
+            "error", Json.map("type", "api_error", "message", message)));
+      }
+    }
+  }
+
+  /** Turns the upstream's answer into the client's. */
+  public interface Pump
+  {
+    void run(InputStream is, OutputStream os) throws IOException;
+  }
+
+  /** How long the client waits for a status line; a refusal comes at once, a long prompt takes minutes. */
+  private static final long STATUS_WAIT_MS = 10_000;
+
+  /**
+   * Answer a streaming request. The stream only starts once the upstream has accepted, so that a
+   * refusal keeps its status; when that takes long it starts anyway, and a refusal becomes an error
+   * in the stream. A client that hangs up ends the upstream's work, also while that is silent.
+   */
+  public static void serve(HttpExchange ex, Dialect dialect, String url, Map<String, Object> body,
+      Map<String, String> headers, Pump pump) throws IOException, InterruptedException
+  {
+    if (Log.traceOn())
+      Log.trace("upstream", "POST " + url + " " + Router.abbreviate(Json.write(body), 4000));
+    HangUp client = HangUp.watch(ex);
+    CompletableFuture<HttpResponse<InputStream>> pending = Upstream.openStream(url, body, headers);
+    HttpResponse<InputStream> resp = Upstream.await(pending, client, STATUS_WAIT_MS);
+    OutputStream os = null;
+    if (resp == null)
+    {
+      os = Router.startStream(ex, dialect.contentType);
+      os.flush();
+      try
+      {
+        resp = Upstream.await(pending, client, Long.MAX_VALUE);
+      }
+      catch (IOException e)
+      {
+        dialect.error(os, "upstream " + url + " failed: " + e.getMessage());
+        return;
+      }
+    }
+    try (InputStream is = resp.body())
+    {
+      if (resp.statusCode() / 100 != 2)
+      {
+        HttpError refused = Upstream.refusal(url, resp, new String(is.readAllBytes(), StandardCharsets.UTF_8));
+        if (os == null)
+          throw refused;
+        dialect.error(os, refused.getMessage());
+        return;
+      }
+      if (os == null)
+        os = Router.startStream(ex, dialect.contentType);
+      Thread.ofVirtual().name("client-watch").start(() -> {
+        try
+        {
+          while (!client.stopped())
+          {
+            if (client.gone())
+            {
+              is.close();
+              return;
+            }
+            Thread.sleep(500);
+          }
+        }
+        catch (InterruptedException | IOException ignored)
+        {
+        }
+      });
+      try
+      {
+        pump.run(is, os);
+      }
+      catch (IOException e) // the upstream's own failures are told in the stream
+      {
+        Log.debug("stream", "client left: " + e.getMessage());
+      }
+      finally
+      {
+        client.stop();
+      }
+    }
+  }
+
+  /** Writing to the client failed, as opposed to reading from the upstream. */
+  private static final class ClientGone extends IOException
+  {
+    private static final long serialVersionUID = 1L;
+
+    ClientGone(IOException cause)
+    {
+      super(cause.getMessage(), cause);
+    }
+  }
+
+  /** One event of an upstream stream; returns true once the answer is known to be whole. */
+  private interface Event
+  {
+    boolean accept(String event, String data) throws IOException;
+  }
+
+  /**
+   * Read an upstream's events to the end. Null when the answer came whole, else what went wrong: the
+   * connection ending proves nothing, since an engine that dies ends it too.
+   */
+  private static String read(InputStream is, Event events) throws ClientGone
+  {
+    boolean[] whole = { false };
+    try
+    {
+      Upstream.forEachSse(is, (event, data) -> {
+        try
+        {
+          whole[0] |= events.accept(event, data);
+        }
+        catch (IOException e)
+        {
+          throw new UncheckedIOException(e);
+        }
+      });
+    }
+    catch (UpstreamError e)
+    {
+      return e.getMessage();
+    }
+    catch (UncheckedIOException e)
+    {
+      throw new ClientGone(e.getCause());
+    }
+    catch (IOException e)
+    {
+      return whole[0] ? null : "the answer broke off: " + e.getMessage();
+    }
+    return whole[0] ? null : "the answer broke off before it was finished";
+  }
+
+  /** The upstream reported an error in the middle of its stream. */
+  private static final class UpstreamError extends RuntimeException
+  {
+    private static final long serialVersionUID = 1L;
+
+    UpstreamError(Object error)
+    {
+      super(error instanceof Map<?, ?> m && m.get("message") != null ? String.valueOf(m.get("message"))
+          : error instanceof String s ? s : Json.write(error));
+    }
+  }
+
+  private static void finish(String problem, ChunkSink sink) throws ClientGone
+  {
+    try
+    {
+      if (problem == null)
+        sink.done();
+      else
+        sink.error(problem);
+    }
+    catch (IOException e)
+    {
+      throw new ClientGone(e);
+    }
+  }
+
 
   // =========================================================================
   // Sources
@@ -35,30 +231,29 @@ public final class Streams
   /** Pump an OpenAI-style SSE stream ("data: {...}" ... "data: [DONE]") into a sink. */
   public static void pumpOpenAiSse(InputStream is, ChunkSink sink) throws IOException
   {
-    try
-    {
-      Upstream.forEachSse(is, (event, data) -> {
-        try
-        {
-          if ("[DONE]".equals(data))
-            return;
-          sink.chunk(Json.parseObj(data));
-        }
-        catch (IOException e)
-        {
-          throw new UncheckedIOException(e);
-        }
-        catch (IllegalArgumentException e)
-        {
-          Log.debug("stream", "unparseable chunk: " + Router.abbreviate(data, 300));
-        }
-      });
-    }
-    catch (UncheckedIOException e)
-    {
-      throw e.getCause();
-    }
-    sink.done();
+    finish(read(is, (event, data) -> {
+      if ("[DONE]".equals(data))
+        return true;
+      Map<String, Object> chunk;
+      try
+      {
+        chunk = Json.parseObj(data);
+      }
+      catch (IllegalArgumentException e)
+      {
+        Log.debug("stream", "unparseable chunk: " + Router.abbreviate(data, 300));
+        return false;
+      }
+      if (chunk.get("error") != null)
+        throw new UpstreamError(chunk.get("error"));
+      sink.chunk(chunk);
+      return finished(chunk);
+    }), sink);
+  }
+
+  private static boolean finished(Map<String, Object> chunk)
+  {
+    return Json.str(Dialects.firstChoice(chunk), "finish_reason", null) != null;
   }
 
   /** Pump an Anthropic SSE stream, synthesizing OpenAI-style chunks into the sink. */
@@ -66,68 +261,65 @@ public final class Streams
   {
     int[] toolIndex = { -1 };
     long[] inputTokens = { 0 };
-    try
-    {
-      Upstream.forEachSse(is, (event, data) -> {
-        try
-        {
-          Map<String, Object> ev = Json.parseObj(data);
-          String type = Json.str(ev, "type", event == null ? "" : event);
-          switch (type)
+    finish(read(is, (event, data) -> {
+      Map<String, Object> ev;
+      try
+      {
+        ev = Json.parseObj(data);
+      }
+      catch (IllegalArgumentException e)
+      {
+        return false;
+      }
+      String type = Json.str(ev, "type", event == null ? "" : event);
+      switch (type)
+      {
+        case "message_start" -> {
+          Map<String, Object> usage = Json.obj(Json.obj(ev.get("message")).get("usage"));
+          // what came from the prompt cache is counted apart, but was in the prompt all the same
+          inputTokens[0] = Json.num(usage, "input_tokens", 0) + Json.num(usage, "cache_read_input_tokens", 0)
+              + Json.num(usage, "cache_creation_input_tokens", 0);
+          sink.chunk(chunk(Json.map("role", "assistant"), null, null));
+        }
+        case "content_block_start" -> {
+          Map<String, Object> block = Json.obj(ev.get("content_block"));
+          if ("tool_use".equals(Json.str(block, "type", "")))
           {
-            case "message_start" -> {
-              Map<String, Object> usage = Json.obj(Json.obj(ev.get("message")).get("usage"));
-              inputTokens[0] = Json.num(usage, "input_tokens", 0);
-              sink.chunk(chunk(Json.map("role", "assistant"), null, null));
-            }
-            case "content_block_start" -> {
-              Map<String, Object> block = Json.obj(ev.get("content_block"));
-              if ("tool_use".equals(Json.str(block, "type", "")))
-              {
-                toolIndex[0]++;
-                sink.chunk(chunk(Json.map("tool_calls", List.of(Json.map(
-                    "index", toolIndex[0], "id", Json.str(block, "id", "call_" + toolIndex[0]),
-                    "type", "function",
-                    "function", Json.map("name", Json.str(block, "name", ""), "arguments", "")))),
-                    null, null));
-              }
-            }
-            case "content_block_delta" -> {
-              Map<String, Object> delta = Json.obj(ev.get("delta"));
-              String dt = Json.str(delta, "type", "");
-              if ("text_delta".equals(dt))
-                sink.chunk(chunk(Json.map("content", Json.str(delta, "text", "")), null, null));
-              else if ("input_json_delta".equals(dt))
-                sink.chunk(chunk(Json.map("tool_calls", List.of(Json.map(
-                    "index", Math.max(toolIndex[0], 0),
-                    "function", Json.map("arguments", Json.str(delta, "partial_json", ""))))),
-                    null, null));
-            }
-            case "message_delta" -> {
-              String stop = Json.str(Json.obj(ev.get("delta")), "stop_reason", null);
-              Map<String, Object> usage = Json.obj(ev.get("usage"));
-              sink.chunk(chunk(Json.map(), Dialects.finishFromAnthropicStop(stop), Json.map(
-                  "prompt_tokens", inputTokens[0],
-                  "completion_tokens", Json.num(usage, "output_tokens", 0))));
-            }
-            default -> {
-            }
+            toolIndex[0]++;
+            sink.chunk(chunk(Json.map("tool_calls", List.of(Json.map(
+                "index", toolIndex[0], "id", Json.str(block, "id", "call_" + toolIndex[0]),
+                "type", "function",
+                "function", Json.map("name", Json.str(block, "name", ""), "arguments", "")))),
+                null, null));
           }
         }
-        catch (IOException e)
-        {
-          throw new UncheckedIOException(e);
+        case "content_block_delta" -> {
+          Map<String, Object> delta = Json.obj(ev.get("delta"));
+          String dt = Json.str(delta, "type", "");
+          if ("text_delta".equals(dt))
+            sink.chunk(chunk(Json.map("content", Json.str(delta, "text", "")), null, null));
+          else if ("input_json_delta".equals(dt))
+            sink.chunk(chunk(Json.map("tool_calls", List.of(Json.map(
+                "index", Math.max(toolIndex[0], 0),
+                "function", Json.map("arguments", Json.str(delta, "partial_json", ""))))),
+                null, null));
         }
-        catch (IllegalArgumentException ignored)
-        {
+        case "message_delta" -> {
+          String stop = Json.str(Json.obj(ev.get("delta")), "stop_reason", null);
+          Map<String, Object> usage = Json.obj(ev.get("usage"));
+          sink.chunk(chunk(Json.map(), Dialects.finishFromAnthropicStop(stop), Json.map(
+              "prompt_tokens", inputTokens[0],
+              "completion_tokens", Json.num(usage, "output_tokens", 0))));
         }
-      });
-    }
-    catch (UncheckedIOException e)
-    {
-      throw e.getCause();
-    }
-    sink.done();
+        case "message_stop" -> {
+          return true;
+        }
+        case "error" -> throw new UpstreamError(ev.get("error"));
+        default -> {
+        }
+      }
+      return false;
+    }), sink);
   }
 
   private static Map<String, Object> chunk(Map<String, Object> delta, String finishReason, Map<String, Object> usage)
@@ -144,43 +336,32 @@ public final class Streams
    * name the client asked for. Engines report the file path they were launched with, and
    * upstream providers report their own ids; neither is meaningful to the caller.
    */
-  public static void relaySseWithModel(InputStream is, OutputStream os, String model) throws IOException
+  public static void relaySseWithModel(InputStream is, OutputStream os, String model, Dialect dialect)
+      throws IOException
   {
-    try
-    {
-      Upstream.forEachSse(is, (event, data) -> {
-        try
-        {
-          if (data.isEmpty() || data.startsWith("["))
-          {
-            Router.sse(os, event, data); // [DONE] and other sentinels pass straight through
-            return;
-          }
-          Map<String, Object> chunk = Json.parseObj(data);
-          applyModel(chunk, model);
-          Router.sse(os, event, chunk);
-        }
-        catch (IOException e)
-        {
-          throw new UncheckedIOException(e);
-        }
-        catch (IllegalArgumentException e)
-        {
-          try
-          {
-            Router.sse(os, event, data); // not JSON: forward verbatim
-          }
-          catch (IOException io)
-          {
-            throw new UncheckedIOException(io);
-          }
-        }
-      });
-    }
-    catch (UncheckedIOException e)
-    {
-      throw e.getCause();
-    }
+    String problem = read(is, (event, data) -> {
+      if (data.isEmpty() || data.startsWith("["))
+      {
+        Router.sse(os, event, data); // [DONE] and other sentinels pass straight through
+        return "[DONE]".equals(data);
+      }
+      Map<String, Object> chunk;
+      try
+      {
+        chunk = Json.parseObj(data);
+      }
+      catch (IllegalArgumentException e)
+      {
+        Router.sse(os, event, data); // not JSON: forward verbatim
+        return false;
+      }
+      applyModel(chunk, model);
+      Router.sse(os, event, chunk);
+      // an error the upstream reports itself has reached the client as it is: nothing to add
+      return finished(chunk) || chunk.get("error") != null || "message_stop".equals(Json.str(chunk, "type", ""));
+    });
+    if (problem != null)
+      dialect.error(os, problem);
   }
 
   /**
@@ -228,6 +409,12 @@ public final class Streams
     public void done() throws IOException
     {
       Router.sse(os, null, "[DONE]");
+    }
+
+    @Override
+    public void error(String message) throws IOException
+    {
+      Dialect.OPENAI.error(os, message);
     }
   }
 
@@ -278,6 +465,12 @@ public final class Streams
     }
 
     abstract void content(String text) throws IOException;
+
+    @Override
+    public void error(String message) throws IOException
+    {
+      Dialect.OLLAMA.error(os, message);
+    }
 
     void thinking(String text) throws IOException
     {
@@ -474,8 +667,16 @@ public final class Streams
       closeBlock();
       Router.sse(os, "message_delta", Json.map("type", "message_delta",
           "delta", Json.map("stop_reason", Dialects.anthropicStopReason(finishReason), "stop_sequence", null),
-          "usage", Json.map("output_tokens", Json.num(usage, "completion_tokens", 0))));
+          // known only now: message_start had to go out before the prompt was counted
+          "usage", Json.map("input_tokens", Json.num(usage, "prompt_tokens", 0),
+              "output_tokens", Json.num(usage, "completion_tokens", 0))));
       Router.sse(os, "message_stop", Json.map("type", "message_stop"));
+    }
+
+    @Override
+    public void error(String message) throws IOException
+    {
+      Dialect.ANTHROPIC.error(os, message);
     }
   }
 }

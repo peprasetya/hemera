@@ -127,10 +127,14 @@ public final class Multipart
   /** Value of a Content-Disposition attribute such as name="x" / filename="y". */
   private static String header(String headers, String attr)
   {
+    String disposition = headerValue(headers, "content-disposition");
+    if (disposition == null)
+      return null;
+    // quoted as a browser writes it, or bare as some clients do
     java.util.regex.Matcher m = java.util.regex.Pattern
-        .compile(attr + "\\s*=\\s*\"([^\"]*)\"", java.util.regex.Pattern.CASE_INSENSITIVE)
-        .matcher(headers);
-    return m.find() ? m.group(1) : null;
+        .compile("[;\\s]" + attr + "\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s\"]+))", java.util.regex.Pattern.CASE_INSENSITIVE)
+        .matcher(disposition);
+    return !m.find() ? null : m.group(1) != null ? m.group(1) : m.group(2);
   }
 
   private static String headerValue(String headers, String name)

@@ -827,6 +827,7 @@ Everything is one JSON document (`hemera.json`), editable in the UI or by hand:
   "keepAliveSeconds": 300,
   "loadTimeoutSeconds": 600,
   "memoryReserveMB": 2048,          // memory kept free when making room for a model
+  "maxRequestMB": 1024,             // the largest request taken; a bigger one is answered 413
   "modelDirs": ["/srv/models/gguf", "/usr/share/ollama/.ollama/models"],
   "librarySearchRoots": [],         // extra globs for GPU runtimes; built-ins cover the usual paths
   "comfyui": {                      // optional; see ComfyUI above

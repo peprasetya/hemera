@@ -70,6 +70,19 @@ public final class VideosApi
     this.jobs = jobs;
     this.comfy = comfy;
     router.add("POST", "/v1/videos", this::create);
+    Thread.ofVirtual().name("videos-purge").start(() -> {
+      try
+      {
+        while (true)
+        {
+          Thread.sleep(5 * 60_000);
+          purge();
+        }
+      }
+      catch (InterruptedException ignored)
+      {
+      }
+    });
     router.add("GET", "/v1/videos", ex -> Router.sendJson(ex, 200, Json.map("object", "list", "data", list())));
     router.addPrefix("GET", "/v1/videos/", this::get);
     router.addPrefix("DELETE", "/v1/videos/", this::delete);
@@ -347,7 +360,7 @@ public final class VideosApi
   }
 
   /** Forget finished videos that are old, or beyond the few most recent. */
-  private void purge()
+  private synchronized void purge()
   {
     long cutoff = System.currentTimeMillis() / 1000 - KEEP_FINISHED_MS / 1000;
     List<Video> finished = new ArrayList<>();

@@ -10,14 +10,16 @@ import com.sun.net.httpserver.HttpExchange;
 /**
  * Whether the client of a request has hung up, asked while hemera is still working on its answer.
  * The JDK's server has no call for this, so the connection's channel is reached the way
- * {@link WebSocket} reaches its streams (hemera.jar's manifest opens jdk.httpserver). The channel
- * is non-blocking and nobody else reads it while the request is being answered: a read finds
- * nothing while the client waits, and the end of the stream once it has gone.
+ * {@link WebSocket} reaches its streams (hemera.jar's manifest opens jdk.httpserver). Nobody else
+ * reads it while the request is being answered: a read finds nothing while the client waits, and
+ * the end of the stream once it has gone. The JDK leaves the channel blocking or not depending on
+ * its version and on the connection's past, so a blocking one is read with a time limit.
  */
 public final class HangUp
 {
   private final SocketChannel chan;
   private boolean spoiled;
+  private boolean stopped;
 
   private HangUp(SocketChannel chan)
   {
@@ -32,7 +34,7 @@ public final class HangUp
       Object impl = field(ex, "impl");
       Object connection = field(impl, "connection");
       Object chan = field(connection, "chan");
-      return new HangUp(chan instanceof SocketChannel s && !s.isBlocking() ? s : null);
+      return new HangUp(chan instanceof SocketChannel s ? s : null);
     }
     catch (ReflectiveOperationException | RuntimeException e)
     {
@@ -43,11 +45,11 @@ public final class HangUp
   /** True once the client has closed its side of the connection. */
   public synchronized boolean gone()
   {
-    if (chan == null || spoiled)
+    if (chan == null || spoiled || stopped)
       return false;
     try
     {
-      int n = chan.read(ByteBuffer.allocate(1));
+      int n = chan.isBlocking() ? timedRead() : chan.read(ByteBuffer.allocate(1));
       if (n > 0)
         spoiled = true; // the client is there, and has started its next request
       return n < 0;
@@ -55,6 +57,34 @@ public final class HangUp
     catch (IOException e)
     {
       return true;
+    }
+  }
+
+  /**
+   * Stop looking, before the answer ends and the connection goes on to its next request. A thread
+   * that watches must be ended this way: interrupting it inside a read would close the connection.
+   */
+  public synchronized void stop()
+  {
+    stopped = true;
+  }
+
+  public synchronized boolean stopped()
+  {
+    return stopped;
+  }
+
+  /** One byte from a blocking channel, 0 when there is none; writing the answer goes on meanwhile. */
+  private int timedRead() throws IOException
+  {
+    chan.socket().setSoTimeout(1);
+    try
+    {
+      return chan.socket().getInputStream().read() < 0 ? -1 : 1;
+    }
+    catch (java.net.SocketTimeoutException e)
+    {
+      return 0;
     }
   }
 

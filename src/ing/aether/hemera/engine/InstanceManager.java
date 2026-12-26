@@ -18,6 +18,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 import ing.aether.hemera.Log;
 import ing.aether.hemera.config.Config;
@@ -32,7 +33,8 @@ public final class InstanceManager
 {
   private final Config cfg;
   private final Map<String, Instance> instances = new ConcurrentHashMap<>();
-  private final Map<String, Object> startLocks = new ConcurrentHashMap<>();
+  /** One load per model at a time. Not monitors: waiting on one holds a virtual thread's carrier before Java 24. */
+  private final Map<String, ReentrantLock> startLocks = new ConcurrentHashMap<>();
   private final HttpClient health = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(500)).build();
 
   public InstanceManager(Config cfg)
@@ -53,8 +55,24 @@ public final class InstanceManager
 
   private final Map<String, LoadState> loads = new ConcurrentHashMap<>();
 
-  /** Engines started but not yet ready, so that a load can be stopped part way. */
-  private final Map<String, Instance> starting = new ConcurrentHashMap<>();
+  /** A model on its way up: what it will need, and its engine once there is one. */
+  private static final class Load
+  {
+    volatile boolean cancelled;
+    volatile Instance engine;
+    volatile long need;
+  }
+
+  /** Loads in progress, so that one can be stopped part way and its memory is spoken for. */
+  private final Map<String, Load> loading = new ConcurrentHashMap<>();
+
+  /** How a model's last load ended, for the requests that were waiting for it. */
+  private record Failure(long at, String message, int status)
+  {
+  }
+
+  private final Map<String, Failure> failures = new ConcurrentHashMap<>();
+  private volatile boolean shuttingDown;
 
   /**
    * Start a model in the background and report progress through {@link #loadStates()}.
@@ -108,8 +126,10 @@ public final class InstanceManager
     String name = Json.str(model, "name", null);
     if (name == null)
       throw new HttpError(400, "model has no name");
-    Object lock = startLocks.computeIfAbsent(name, k -> new Object());
-    synchronized (lock)
+    long asked = System.nanoTime();
+    ReentrantLock lock = startLocks.computeIfAbsent(name, k -> new ReentrantLock());
+    lock.lock();
+    try
     {
       Instance existing = instances.get(name);
       if (existing != null)
@@ -119,23 +139,45 @@ public final class InstanceManager
           existing.touch();
           return existing;
         }
-        instances.remove(name);
+        instances.remove(name, existing);
         if (existing.process.isAlive())
           stopProcess(existing.process); // the engine dropped the model but runs on
       }
+      // the load this request was waiting for failed or was stopped: so did this request, rather
+      // than every waiting one loading a broken (or unwanted) model again in turn
+      Failure failed = failures.get(name);
+      if (failed != null && failed.at - asked > 0)
+        throw new HttpError(failed.status, failed.message);
+      Load load = new Load();
+      loading.put(name, load);
       Instance started;
       try
       {
-        started = start(model);
+        started = start(model, load);
+      }
+      catch (Exception | Error e)
+      {
+        if (load.engine != null)
+          stopProcess(load.engine.process); // whatever went wrong, no engine is left behind
+        failures.put(name, new Failure(System.nanoTime(), String.valueOf(e.getMessage()),
+            e instanceof HttpError he ? he.status : 500));
+        throw e;
       }
       finally
       {
-        starting.remove(name);
+        loading.remove(name, load);
       }
+      failures.remove(name);
       instances.put(name, started);
+      if (shuttingDown)
+        stop(name);
       engineChanges.incrementAndGet();
       loads.remove(name);
       return started;
+    }
+    finally
+    {
+      lock.unlock();
     }
   }
 
@@ -148,7 +190,7 @@ public final class InstanceManager
       "vae", "llm", "llm_vision", "t5xxl", "clip_l", "clip_g", "clip_vision", "qwen2vl",
       "qwen2vl_vision", "tae", "taesd", "audio-vae", "embeddings-connectors", "high-noise-diffusion-model", "uncond-diffusion-model");
 
-  private Instance start(Map<String, Object> model) throws Exception
+  private Instance start(Map<String, Object> model, Load load) throws Exception
   {
     String name = Json.str(model, "name", "?");
     String engineName = Json.str(model, "engine", "llama.cpp");
@@ -352,11 +394,13 @@ public final class InstanceManager
     Log.debug("instance", "command: " + String.join(" ", cmd));
     Log.debug("instance", "LD_LIBRARY_PATH=" + env.get("LD_LIBRARY_PATH"));
 
+    if (load.cancelled || shuttingDown)
+      throw new HttpError(499, "loading '" + name + "' was stopped");
     Process proc = pb.start();
-    preferOomVictim(proc);
     long keepAlive = Json.num(model, "keepAliveSeconds", cfg.defaultKeepAlive());
     Instance instance = new Instance(name, proc, port, engineDesc, keepAlive);
-    starting.put(name, instance);
+    load.engine = instance;
+    preferOomVictim(proc);
     pumpOutput(instance);
 
     String healthPath = Json.str(engineCfg, "healthPath", "/health");
@@ -364,7 +408,7 @@ public final class InstanceManager
     long deadline = System.currentTimeMillis() + timeoutMs;
     while (System.currentTimeMillis() < deadline)
     {
-      if (instance.cancelled)
+      if (load.cancelled || shuttingDown)
         throw new HttpError(499, "loading '" + name + "' was stopped");
       if (!proc.isAlive())
         throw new HttpError(500, "engine process for '" + name + "' exited (code " + proc.exitValue()
@@ -378,16 +422,10 @@ public final class InstanceManager
         if (resp.statusCode() == 200)
         {
           if (magnitude)
-            try
-            {
-              MagnitudeEngine.load(instance, engineCfg, model, file, deadline, this::makeRoom);
-              Instance.servedAt(port, instance);
-            }
-            catch (Exception e)
-            {
-              stopProcess(proc);
-              throw e;
-            }
+          {
+            MagnitudeEngine.load(instance, engineCfg, model, file, deadline, this::makeRoom);
+            Instance.servedAt(port, instance);
+          }
           Log.info("instance", "'" + name + "' is ready on port " + port);
           instance.touch();
           return instance;
@@ -399,7 +437,6 @@ public final class InstanceManager
       }
       Thread.sleep(500);
     }
-    stopProcess(proc);
     throw new HttpError(500, "timeout waiting for '" + name + "' to become ready ("
         + timeoutMs / 1000 + "s; adjust loadTimeoutSeconds in hemera.json)");
   }
@@ -488,11 +525,24 @@ public final class InstanceManager
     return Json.num(model, "memoryMB", 0) > 0 ? Json.num(model, "memoryMB", 0) * mb : total + extra;
   }
 
+  private static final java.util.regex.Pattern FIRST_PART =
+      java.util.regex.Pattern.compile("(.+)-00001-of-(\\d{5})\\.gguf", java.util.regex.Pattern.CASE_INSENSITIVE);
+
   private static long size(String path)
   {
     try
     {
-      return path.isEmpty() ? 0 : Files.size(Path.of(path));
+      if (path.isEmpty())
+        return 0;
+      Path first = Path.of(path);
+      java.util.regex.Matcher m = FIRST_PART.matcher(first.getFileName().toString());
+      if (!m.matches())
+        return Files.size(first);
+      // a model split over several files is named by its first
+      long total = 0;
+      for (int i = 1; i <= Integer.parseInt(m.group(2)); i++)
+        total += Files.size(first.resolveSibling(String.format("%s-%05d-of-%s.gguf", m.group(1), i, m.group(2))));
+      return total;
     }
     catch (IOException e)
     {
@@ -517,6 +567,8 @@ public final class InstanceManager
         for (Path card : cards)
         {
           Path dev = card.resolve("device");
+          if (!Files.isReadable(dev.resolve("mem_info_gtt_total")))
+            continue; // not an AMD card; the next one may be
           long total = Long.parseLong(Files.readString(dev.resolve("mem_info_gtt_total")).trim());
           long used = Long.parseLong(Files.readString(dev.resolve("mem_info_gtt_used")).trim());
           avail = Math.min(avail, total - used);
@@ -534,15 +586,48 @@ public final class InstanceManager
    * then ComfyUI's cached models. A model still serving a request is never touched, and if that
    * is not enough hemera loads anyway and lets the kernel decide, as it did before.
    */
-  public synchronized void makeRoom(String forModel, long need)
+  public void makeRoom(String forModel, long need)
+  {
+    roomLock.lock();
+    try
+    {
+      Load load = loading.get(forModel);
+      if (load != null)
+        load.need = need;
+      unloadFor(forModel, need);
+    }
+    finally
+    {
+      roomLock.unlock();
+    }
+  }
+
+  private final ReentrantLock roomLock = new ReentrantLock();
+
+  /** What is free for one model: less what others loading at this moment have yet to take. */
+  private long availableFor(String forModel)
+  {
+    long spokenFor = 0;
+    for (Map.Entry<String, Load> e : loading.entrySet())
+    {
+      Load l = e.getValue();
+      if (e.getKey().equals(forModel) || l.need <= 0)
+        continue;
+      Instance engine = l.engine;
+      spokenFor += Math.max(0, l.need - (engine == null ? 0 : ProcessMemory.of(engine.process).total()));
+    }
+    return available() - spokenFor;
+  }
+
+  private void unloadFor(String forModel, long need)
   {
     long mb = 1024L * 1024;
     long reserve = Json.num(cfg.data(), "memoryReserveMB", 2048) * mb;
-    if (available() >= need + reserve)
+    if (availableFor(forModel) >= need + reserve)
       return;
     Log.info("instance", "'" + forModel + "' needs about " + need / (1024 * mb) + " GB, "
-        + available() / (1024 * mb) + " GB free: unloading idle models");
-    while (available() < need + reserve)
+        + availableFor(forModel) / (1024 * mb) + " GB free: unloading idle models");
+    while (availableFor(forModel) < need + reserve)
     {
       Instance victim = instances.values().stream()
           .filter(i -> i.alive() && !i.busy() && !i.name.equals(forModel))
@@ -552,10 +637,10 @@ public final class InstanceManager
       else if (reclaimers.stream().noneMatch(java.util.function.BooleanSupplier::getAsBoolean))
       {
         Log.warn("instance", "nothing idle left to unload for '" + forModel + "'; "
-            + available() / (1024 * mb) + " GB free, loading anyway");
+            + availableFor(forModel) / (1024 * mb) + " GB free, loading anyway");
         return;
       }
-      for (int i = 0; i < 20 && available() < need + reserve; i++) // the kernel frees pages a moment later
+      for (int i = 0; i < 20 && availableFor(forModel) < need + reserve; i++) // the kernel frees pages a moment later
         try { Thread.sleep(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
     }
   }
@@ -618,7 +703,7 @@ public final class InstanceManager
     Instance i = instances.get(name);
     if (i != null && !i.alive())
     {
-      instances.remove(name);
+      instances.remove(name, i);
       return null;
     }
     return i;
@@ -630,17 +715,38 @@ public final class InstanceManager
     if (i == null)
     {
       // still loading: stop the engine, and the load gives up as soon as it notices
-      i = starting.remove(name);
-      if (i == null)
+      Load load = loading.get(name);
+      if (load == null)
         return false;
-      i.cancelled = true;
-      Log.info("instance", "Stopping '" + name + "' while it loads (pid " + i.process.pid() + ")");
-      stopProcess(i.process);
+      load.cancelled = true;
+      i = load.engine;
+      Log.info("instance", "Stopping '" + name + "' while it loads"
+          + (i == null ? "" : " (pid " + i.process.pid() + ")"));
+      if (i != null)
+      {
+        i.cancelled = true;
+        stopProcess(i.process);
+      }
       return true;
     }
     Log.info("instance", "Stopping '" + name + "' (pid " + i.process.pid() + ")");
     stopProcess(i.process);
     engineChanges.incrementAndGet();
+    return true;
+  }
+
+  /**
+   * Unload a model as ollama's "keep_alive": 0 asks: now if it is idle, else as soon as the
+   * answers it is giving to others are finished. A model still loading for somebody is left alone.
+   */
+  public boolean stopWhenIdle(String name)
+  {
+    Instance i = instances.get(name);
+    if (i == null)
+      return false;
+    if (!i.busy())
+      return stop(name);
+    i.unloadWhenIdle = true;
     return true;
   }
 
@@ -655,7 +761,9 @@ public final class InstanceManager
     if (i == null)
       return false;
     Log.info("instance", "Killing '" + name + "' (pid " + i.process.pid() + ")");
+    List<ProcessHandle> children = i.process.descendants().toList();
     i.process.destroyForcibly();
+    children.forEach(ProcessHandle::destroyForcibly);
     try
     {
       i.process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
@@ -676,6 +784,9 @@ public final class InstanceManager
 
   public void stopAll()
   {
+    shuttingDown = true;
+    for (String name : List.copyOf(loading.keySet()))
+      stop(name);
     for (String name : List.copyOf(instances.keySet()))
       stop(name);
   }
@@ -687,7 +798,7 @@ public final class InstanceManager
       if (i.alive())
         out.add(i);
       else
-        instances.remove(i.name);
+        instances.remove(i.name, i);
     out.sort(Comparator.comparing(i -> i.name));
     return out;
   }
@@ -784,18 +895,27 @@ public final class InstanceManager
 
   private static void stopProcess(Process p)
   {
+    // an engine may be a script, or have workers of its own: they go with it
+    List<ProcessHandle> children = p.descendants().toList();
     signal("-CONT", List.of(p)); // a frozen process cannot act on being asked to stop
     p.destroy();
     try
     {
       if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS))
         p.destroyForcibly();
+      if (children.stream().anyMatch(ProcessHandle::isAlive))
+      {
+        children.forEach(ProcessHandle::destroy);
+        for (int i = 0; i < 10 && children.stream().anyMatch(ProcessHandle::isAlive); i++)
+          Thread.sleep(100);
+      }
     }
     catch (InterruptedException e)
     {
       p.destroyForcibly();
       Thread.currentThread().interrupt();
     }
+    children.forEach(ProcessHandle::destroyForcibly);
   }
 
   private void reaperLoop()
@@ -810,7 +930,7 @@ public final class InstanceManager
         {
           if (!i.alive())
           {
-            instances.remove(i.name);
+            instances.remove(i.name, i);
             continue;
           }
           if (i.engineServes != null && !i.busy() && !i.engineServes.getAsBoolean())
@@ -822,6 +942,12 @@ public final class InstanceManager
           }
           if (i.busy())
             continue;
+          if (i.unloadWhenIdle)
+          {
+            Log.info("instance", "Unloading '" + i.name + "' as asked, now that it is idle");
+            stop(i.name);
+            continue;
+          }
           if (i.keepAliveSec >= 0 && now - i.lastUsed > i.keepAliveSec * 1000L)
           {
             Log.info("instance", "Unloading idle '" + i.name + "' (keep-alive " + i.keepAliveSec + "s)");
@@ -860,17 +986,28 @@ public final class InstanceManager
       return null;
     try
     {
-      long mult = 1;
-      if (s.endsWith("ms")) { return Long.parseLong(s.substring(0, s.length() - 2)) / 1000; }
-      char last = s.charAt(s.length() - 1);
-      if (last == 's') { s = s.substring(0, s.length() - 1); }
-      else if (last == 'm') { mult = 60; s = s.substring(0, s.length() - 1); }
-      else if (last == 'h') { mult = 3600; s = s.substring(0, s.length() - 1); }
-      return Long.parseLong(s) * mult;
+      return Long.parseLong(s);
     }
     catch (NumberFormatException e)
     {
-      return null;
+      // a duration as Go writes it: "90s", "1.5h", "1h30m", "-1m"
     }
+    boolean negative = s.startsWith("-");
+    String d = negative || s.startsWith("+") ? s.substring(1) : s;
+    if (!d.matches("(\\d+(\\.\\d+)?(ns|us|µs|ms|s|m|h))+"))
+      return null;
+    double seconds = 0;
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)(ns|us|µs|ms|s|m|h)").matcher(d);
+    while (m.find())
+      seconds += Double.parseDouble(m.group(1)) * switch (m.group(2))
+      {
+        case "h" -> 3600;
+        case "m" -> 60;
+        case "s" -> 1;
+        case "ms" -> 1e-3;
+        case "ns" -> 1e-9;
+        default -> 1e-6;
+      };
+    return negative && seconds > 0 ? -1L : (long) seconds;
   }
 }

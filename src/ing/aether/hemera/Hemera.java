@@ -92,6 +92,7 @@ public final class Hemera
     comfy.setEngineChanges(im::engineChanges);
 
     Router router = new Router();
+    Router.limitBody(() -> ing.aether.hemera.json.Json.num(cfg.data(), "maxRequestMB", 1024) << 20);
     // Root: ollama clients probe "GET /" for the plain-text banner; browsers get the UI.
     router.add("GET", "/", ex -> {
       String accept = ex.getRequestHeaders().getFirst("Accept");

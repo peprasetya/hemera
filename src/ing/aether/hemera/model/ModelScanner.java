@@ -47,12 +47,44 @@ public final class ModelScanner
     return out;
   }
 
+  /** Every file below a directory; a folder that cannot be read is passed over, not the end of the scan. */
+  private static List<Path> files(Path dir, int depth) throws IOException
+  {
+    List<Path> out = new ArrayList<>();
+    Files.walkFileTree(dir, java.util.Set.of(), depth, new java.nio.file.SimpleFileVisitor<Path>()
+    {
+      @Override
+      public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
+      {
+        if (Files.isRegularFile(file))
+          out.add(file);
+        return java.nio.file.FileVisitResult.CONTINUE;
+      }
+
+      @Override
+      public java.nio.file.FileVisitResult visitFileFailed(Path file, IOException e)
+      {
+        Log.warn("scan", "skipping " + file + ": " + e);
+        return java.nio.file.FileVisitResult.CONTINUE;
+      }
+
+      @Override
+      public java.nio.file.FileVisitResult postVisitDirectory(Path d, IOException e)
+      {
+        if (e != null)
+          Log.warn("scan", "could not read all of " + d + ": " + e);
+        return java.nio.file.FileVisitResult.CONTINUE;
+      }
+    });
+    return out;
+  }
+
   private static void scanGgufTree(Path dir, String dirStr, List<Map<String, Object>> out)
   {
     List<Map<String, Object>> found = new ArrayList<>();
-    try (Stream<Path> walk = Files.walk(dir, 8))
+    try
     {
-      List<Path> ggufs = walk.filter(Files::isRegularFile)
+      List<Path> ggufs = files(dir, 8).stream()
           .filter(p -> p.getFileName().toString().toLowerCase().endsWith(".gguf"))
           .sorted()
           .toList();
@@ -121,9 +153,9 @@ public final class ModelScanner
   private static void scanOllamaRepo(Path repo, String dirStr, List<Map<String, Object>> out)
   {
     Path manifests = repo.resolve("manifests");
-    try (Stream<Path> walk = Files.walk(manifests, 6))
+    try
     {
-      for (Path mf : walk.filter(Files::isRegularFile).sorted().toList())
+      for (Path mf : files(manifests, 6).stream().sorted().toList())
       {
         try
         {

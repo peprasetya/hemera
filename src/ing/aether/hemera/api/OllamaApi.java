@@ -1,6 +1,5 @@
 package ing.aether.hemera.api;
 
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -15,6 +14,7 @@ import ing.aether.hemera.Hemera;
 import ing.aether.hemera.config.Config;
 import ing.aether.hemera.engine.Instance;
 import ing.aether.hemera.engine.InstanceManager;
+import ing.aether.hemera.http.HangUp;
 import ing.aether.hemera.http.HttpError;
 import ing.aether.hemera.http.Router;
 import ing.aether.hemera.json.Json;
@@ -278,7 +278,7 @@ public final class OllamaApi
     Map<String, Object> model = require(name, raw);
     if (keepAlive != null && keepAlive == 0 && messages.isEmpty())
     {
-      im.stop(name);
+      im.stopWhenIdle(name);
       Router.sendJson(ex, 200, loadResponse(raw, "unload"));
       return;
     }
@@ -298,12 +298,12 @@ public final class OllamaApi
     {
       if (Json.bool(body, "stream", true))
       {
-        OutputStream os = Router.startStream(ex, "application/x-ndjson");
-        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.OllamaChatSink(os, raw));
+        Streams.serve(ex, Streams.Dialect.OLLAMA, url, oBody, null,
+            (is, os) -> Streams.pumpOpenAiSse(is, new Streams.OllamaChatSink(os, raw)));
       }
       else
         Router.sendJson(ex, 200,
-            Dialects.openaiRespToOllamaChat(Upstream.postJson(url, oBody, null), raw, startNs));
+            Dialects.openaiRespToOllamaChat(Upstream.postJson(url, oBody, null, HangUp.watch(ex)), raw, startNs));
     }
   }
 
@@ -332,7 +332,7 @@ public final class OllamaApi
     Map<String, Object> model = require(name, raw);
     if (keepAlive != null && keepAlive == 0 && prompt.isEmpty())
     {
-      im.stop(name);
+      im.stopWhenIdle(name);
       Router.sendJson(ex, 200, genLoadResponse(raw, "unload"));
       return;
     }
@@ -356,6 +356,8 @@ public final class OllamaApi
         messages.add(Json.map("role", "system", "content", Json.str(body, "system", "")));
       messages.add(Json.map("role", "user", "content", p));
       oBody.put("messages", messages);
+      oBody.remove("json_schema");
+      Dialects.format(body.get("format"), oBody);
     }
     boolean multimodal = oBody.containsKey("messages");
     String url = "http://127.0.0.1:" + inst.port + (multimodal ? "/v1/chat/completions" : "/v1/completions");
@@ -363,12 +365,12 @@ public final class OllamaApi
     {
       if (Json.bool(body, "stream", true))
       {
-        OutputStream os = Router.startStream(ex, "application/x-ndjson");
-        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, null), new Streams.OllamaGenerateSink(os, raw));
+        Streams.serve(ex, Streams.Dialect.OLLAMA, url, oBody, null,
+            (is, os) -> Streams.pumpOpenAiSse(is, new Streams.OllamaGenerateSink(os, raw)));
       }
       else
         Router.sendJson(ex, 200,
-            Dialects.openaiRespToOllamaGenerate(Upstream.postJson(url, oBody, null), raw, startNs));
+            Dialects.openaiRespToOllamaGenerate(Upstream.postJson(url, oBody, null, HangUp.watch(ex)), raw, startNs));
     }
   }
 
@@ -386,7 +388,7 @@ public final class OllamaApi
     Map<String, Object> resp;
     if (proxy != null)
     {
-      oBody.put("model", Json.str(proxy, "upstreamModel", raw));
+      oBody.put("model", ProxyDispatcher.upstreamModel(proxy, body));
       String b = Json.str(proxy, "baseUrl", "");
       while (b.endsWith("/"))
         b = b.substring(0, b.length() - 1);

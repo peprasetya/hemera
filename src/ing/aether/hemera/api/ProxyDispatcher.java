@@ -1,6 +1,5 @@
 package ing.aether.hemera.api;
 
-import java.io.OutputStream;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -8,6 +7,7 @@ import java.util.Map;
 import com.sun.net.httpserver.HttpExchange;
 
 import ing.aether.hemera.config.Config;
+import ing.aether.hemera.http.HangUp;
 import ing.aether.hemera.http.HttpError;
 import ing.aether.hemera.http.Router;
 import ing.aether.hemera.json.Json;
@@ -75,9 +75,10 @@ public final class ProxyDispatcher
     return h;
   }
 
-  private static String upstreamModel(Map<String, Object> proxy, Map<String, Object> body)
+  static String upstreamModel(Map<String, Object> proxy, Map<String, Object> body)
   {
-    return Json.str(proxy, "upstreamModel", Json.str(body, "model", ""));
+    String own = Json.str(proxy, "upstreamModel", "");
+    return own.isBlank() ? Json.str(body, "model", "") : own;
   }
 
   // ---- OpenAI-dialect client (/v1/chat/completions) -----------------------
@@ -94,12 +95,12 @@ public final class ProxyDispatcher
       String url = base(proxy) + "/v1/messages";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.pumpAnthropicSse(Upstream.postStream(url, aBody, headers(proxy)), new Streams.OpenAiSseSink(os, requested));
+        Streams.serve(ex, Streams.Dialect.OPENAI, url, aBody, headers(proxy),
+            (is, os) -> Streams.pumpAnthropicSse(is, new Streams.OpenAiSseSink(os, requested)));
       }
       else
         Router.sendJson(ex, 200,
-            Dialects.anthropicRespToOpenai(Upstream.postJson(url, aBody, headers(proxy)), requested));
+            Dialects.anthropicRespToOpenai(Upstream.postJson(url, aBody, headers(proxy), HangUp.watch(ex)), requested));
     }
     else
     {
@@ -107,12 +108,12 @@ public final class ProxyDispatcher
       String url = base(proxy) + "/chat/completions";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.relaySseWithModel(Upstream.postStream(url, body, headers(proxy)), os, requested);
+        Streams.serve(ex, Streams.Dialect.OPENAI, url, body, headers(proxy),
+            (is, os) -> Streams.relaySseWithModel(is, os, requested, Streams.Dialect.OPENAI));
       }
       else
       {
-        Map<String, Object> resp = Upstream.postJson(url, body, headers(proxy));
+        Map<String, Object> resp = Upstream.postJson(url, body, headers(proxy), HangUp.watch(ex));
         Streams.applyModel(resp, requested);
         Router.sendJson(ex, 200, resp);
       }
@@ -130,12 +131,12 @@ public final class ProxyDispatcher
     String url = base(proxy) + path;
     if (Json.bool(body, "stream", false))
     {
-      OutputStream os = Router.startStream(ex, "text/event-stream");
-      Streams.relaySseWithModel(Upstream.postStream(url, body, headers(proxy)), os, requested);
+      Streams.serve(ex, Streams.Dialect.OPENAI, url, body, headers(proxy),
+          (is, os) -> Streams.relaySseWithModel(is, os, requested, Streams.Dialect.OPENAI));
     }
     else
     {
-      Map<String, Object> resp = Upstream.postJson(url, body, headers(proxy));
+      Map<String, Object> resp = Upstream.postJson(url, body, headers(proxy), HangUp.watch(ex));
       Streams.applyModel(resp, requested);
       Router.sendJson(ex, 200, resp);
     }
@@ -158,26 +159,24 @@ public final class ProxyDispatcher
       String url = base(proxy) + "/v1/messages";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "application/x-ndjson");
-        Streams.pumpAnthropicSse(Upstream.postStream(url, aBody, headers(proxy)),
-            new Streams.OllamaChatSink(os, name));
+        Streams.serve(ex, Streams.Dialect.OLLAMA, url, aBody, headers(proxy),
+            (is, os) -> Streams.pumpAnthropicSse(is, new Streams.OllamaChatSink(os, name)));
       }
       else
         Router.sendJson(ex, 200, Dialects.openaiRespToOllamaChat(
-            Dialects.anthropicRespToOpenai(Upstream.postJson(url, aBody, headers(proxy)), name), name, startNs));
+            Dialects.anthropicRespToOpenai(Upstream.postJson(url, aBody, headers(proxy), HangUp.watch(ex)), name), name, startNs));
     }
     else
     {
       String url = base(proxy) + "/chat/completions";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "application/x-ndjson");
-        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, headers(proxy)),
-            new Streams.OllamaChatSink(os, name));
+        Streams.serve(ex, Streams.Dialect.OLLAMA, url, oBody, headers(proxy),
+            (is, os) -> Streams.pumpOpenAiSse(is, new Streams.OllamaChatSink(os, name)));
       }
       else
         Router.sendJson(ex, 200,
-            Dialects.openaiRespToOllamaChat(Upstream.postJson(url, oBody, headers(proxy)), name, startNs));
+            Dialects.openaiRespToOllamaChat(Upstream.postJson(url, oBody, headers(proxy), HangUp.watch(ex)), name, startNs));
     }
   }
 
@@ -188,6 +187,7 @@ public final class ProxyDispatcher
         "model", Json.str(body, "model", ""),
         "messages", List.of(Json.map("role", "user", "content", Json.str(body, "prompt", ""))),
         "stream", Json.bool(body, "stream", true),
+        "format", body.get("format"),
         "options", Json.obj(body.get("options")));
     String name = Json.str(body, "model", "");
     boolean stream = Json.bool(body, "stream", true);
@@ -202,26 +202,24 @@ public final class ProxyDispatcher
       String url = base(proxy) + "/v1/messages";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "application/x-ndjson");
-        Streams.pumpAnthropicSse(Upstream.postStream(url, aBody, headers(proxy)),
-            new Streams.OllamaGenerateSink(os, name));
+        Streams.serve(ex, Streams.Dialect.OLLAMA, url, aBody, headers(proxy),
+            (is, os) -> Streams.pumpAnthropicSse(is, new Streams.OllamaGenerateSink(os, name)));
       }
       else
         Router.sendJson(ex, 200, Dialects.openaiRespToOllamaGenerate(
-            Dialects.anthropicRespToOpenai(Upstream.postJson(url, aBody, headers(proxy)), name), name, startNs));
+            Dialects.anthropicRespToOpenai(Upstream.postJson(url, aBody, headers(proxy), HangUp.watch(ex)), name), name, startNs));
     }
     else
     {
       String url = base(proxy) + "/chat/completions";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "application/x-ndjson");
-        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, headers(proxy)),
-            new Streams.OllamaGenerateSink(os, name));
+        Streams.serve(ex, Streams.Dialect.OLLAMA, url, oBody, headers(proxy),
+            (is, os) -> Streams.pumpOpenAiSse(is, new Streams.OllamaGenerateSink(os, name)));
       }
       else
         Router.sendJson(ex, 200,
-            Dialects.openaiRespToOllamaGenerate(Upstream.postJson(url, oBody, headers(proxy)), name, startNs));
+            Dialects.openaiRespToOllamaGenerate(Upstream.postJson(url, oBody, headers(proxy), HangUp.watch(ex)), name, startNs));
     }
   }
 
@@ -236,14 +234,18 @@ public final class ProxyDispatcher
     {
       body.put("model", upstreamModel(proxy, body));
       String url = base(proxy) + "/v1/messages";
+      Map<String, String> headers = headers(proxy);
+      List<String> beta = ex.getRequestHeaders().get("anthropic-beta");
+      if (beta != null)
+        headers.put("anthropic-beta", String.join(",", beta));
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.relaySseWithModel(Upstream.postStream(url, body, headers(proxy)), os, requested);
+        Streams.serve(ex, Streams.Dialect.ANTHROPIC, url, body, headers,
+            (is, os) -> Streams.relaySseWithModel(is, os, requested, Streams.Dialect.ANTHROPIC));
       }
       else
       {
-        Map<String, Object> resp = Upstream.postJson(url, body, headers(proxy));
+        Map<String, Object> resp = Upstream.postJson(url, body, headers, HangUp.watch(ex));
         Streams.applyModel(resp, requested);
         Router.sendJson(ex, 200, resp);
       }
@@ -255,13 +257,12 @@ public final class ProxyDispatcher
       String url = base(proxy) + "/chat/completions";
       if (stream)
       {
-        OutputStream os = Router.startStream(ex, "text/event-stream");
-        Streams.pumpOpenAiSse(Upstream.postStream(url, oBody, headers(proxy)),
-            new Streams.AnthropicSseSink(os, requested));
+        Streams.serve(ex, Streams.Dialect.ANTHROPIC, url, oBody, headers(proxy),
+            (is, os) -> Streams.pumpOpenAiSse(is, new Streams.AnthropicSseSink(os, requested)));
       }
       else
         Router.sendJson(ex, 200,
-            Dialects.openaiRespToAnthropic(Upstream.postJson(url, oBody, headers(proxy)), requested));
+            Dialects.openaiRespToAnthropic(Upstream.postJson(url, oBody, headers(proxy), HangUp.watch(ex)), requested));
     }
   }
 }

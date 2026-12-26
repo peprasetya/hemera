@@ -296,17 +296,32 @@ public final class SpeechApi
     return ffmpeg(wav, args);
   }
 
+  /** The containers ffmpeg may open: recordings, not the playlists that name other files to read. */
+  private static final String RECORDINGS = "aac,ac3,aiff,amr,amrnb,amrwb,ape,asf,au,avi,caf,dts,dsf,eac3,flac,flv,gsm,loas,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,ogg,tta,w64,wav,wv,voc,tak,mpc,mpc8,dtshd,truehd";
+
+  /** Refuse text posing as a recording: ffmpeg would take a playlist and open the files it names. */
+  static void requireRecording(byte[] in)
+  {
+    String head = new String(in, 0, Math.min(in.length, 512), StandardCharsets.ISO_8859_1);
+    String start = head.replaceFirst("^(\\u00ef\\u00bb\\u00bf)?\\s*", "").toLowerCase(java.util.Locale.ROOT);
+    if (start.startsWith("#extm3u") || start.startsWith("ffconcat") || start.startsWith("<")
+        || head.chars().allMatch(c -> c >= 32 && c < 127 || c == '\n' || c == '\r' || c == '\t'))
+      throw new HttpError(400, "the file is not a recording");
+  }
+
   /**
    * Run ffmpeg over a recording. The input goes through a temporary file, not a pipe: an M4A
    * from a phone keeps its index at the end, which ffmpeg cannot seek back to in a pipe.
    */
   static byte[] ffmpeg(byte[] in, List<String> outputArgs) throws Exception
   {
+    requireRecording(in);
     Path tmp = Files.createTempFile("hemera-audio-", ".in");
     try
     {
       Files.write(tmp, in);
-      List<String> cmd = new ArrayList<>(List.of("ffmpeg", "-hide_banner", "-loglevel", "error", "-i", tmp.toString()));
+      List<String> cmd = new ArrayList<>(List.of("ffmpeg", "-hide_banner", "-loglevel", "error",
+          "-format_whitelist", RECORDINGS, "-i", tmp.toString()));
       cmd.addAll(outputArgs);
       cmd.add("pipe:1");
       Process p = new ProcessBuilder(cmd).redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null"))).start();

@@ -69,11 +69,28 @@ public final class Router
     {
       if ("OPTIONS".equals(method))
       {
-        cors(ex);
-        ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS");
-        ex.getResponseHeaders().set("Access-Control-Allow-Headers", "*");
+        // The admin API is same-origin only (the /configure/ UI); granting it CORS would let any
+        // web page a browser has open drive it cross-origin. Answer its preflight without the
+        // Allow-* headers so a cross-origin browser PUT/DELETE is refused by the browser.
+        if (!isAdmin(path))
+        {
+          cors(ex);
+          ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS");
+          ex.getResponseHeaders().set("Access-Control-Allow-Headers", "*");
+        }
         ex.sendResponseHeaders(204, -1);
         ex.close();
+        return;
+      }
+      // A state-changing admin request that a browser marks as cross-site (or whose Origin does
+      // not match the Host) is cross-site request forgery: refuse it. Non-browser clients (the
+      // ollama/OpenAI/Anthropic SDKs, aether.ing server-side, curl) send neither header and pass.
+      if (isAdmin(path) && isWrite(method) && isCrossSite(ex))
+      {
+        Log.warn("http", "refused cross-site " + method + " " + path + " (origin="
+            + ex.getRequestHeaders().getFirst("Origin") + ", sec-fetch-site="
+            + ex.getRequestHeaders().getFirst("Sec-Fetch-Site") + ")");
+        sendJson(ex, 403, Json.map("error", "cross-site request to the admin API is refused"));
         return;
       }
       Route match = null;
@@ -126,14 +143,79 @@ public final class Router
 
   public static void cors(HttpExchange ex)
   {
+    // Never advertise CORS for the admin API: its responses (config, secrets) must not be
+    // readable by a cross-origin page, and it has no cross-origin use.
+    if (isAdmin(ex.getRequestURI().getPath()))
+      return;
     ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+  }
+
+  /** Admin + configuration endpoints that run programs, delete files or hold secrets. */
+  static boolean isAdmin(String path)
+  {
+    return path.startsWith("/hemera/api/");
+  }
+
+  private static boolean isWrite(String method)
+  {
+    return !"GET".equals(method) && !"HEAD".equals(method) && !"OPTIONS".equals(method);
+  }
+
+  /**
+   * True when a request is a browser request from another site. Browsers set Sec-Fetch-Site on
+   * every request (same-origin/same-site/cross-site/none); older ones at least send Origin on
+   * writes. A request carrying neither is not a browser request (an SDK, aether.ing server-side,
+   * curl), and is allowed.
+   */
+  static boolean isCrossSite(HttpExchange ex)
+  {
+    String site = ex.getRequestHeaders().getFirst("Sec-Fetch-Site");
+    if (site != null)
+      return !"same-origin".equals(site) && !"none".equals(site);
+    String origin = ex.getRequestHeaders().getFirst("Origin");
+    if (origin == null || origin.isBlank())
+      return false; // no browser markers at all: a non-browser client (SDK, server-side, curl)
+    if ("null".equals(origin))
+      return true; // an opaque origin (e.g. a sandboxed page) is cross-site
+    String host = ex.getRequestHeaders().getFirst("Host");
+    return !originMatchesHost(origin, host);
+  }
+
+  /** Does an Origin header (scheme://host[:port]) address the same host:port as the Host header? */
+  private static boolean originMatchesHost(String origin, String host)
+  {
+    if (host == null)
+      return false;
+    int scheme = origin.indexOf("://");
+    String originAuthority = scheme < 0 ? origin : origin.substring(scheme + 3);
+    return originAuthority.equals(host);
+  }
+
+  /** The largest request body taken, in bytes ("maxRequestMB"): a request is held in memory whole. */
+  private static volatile java.util.function.LongSupplier maxBody = () -> 1L << 30;
+
+  public static void limitBody(java.util.function.LongSupplier bytes)
+  {
+    maxBody = bytes;
+  }
+
+  private static byte[] limited(HttpExchange ex, InputStream is) throws IOException
+  {
+    int max = (int) Math.max(1, Math.min(maxBody.getAsLong(), Integer.MAX_VALUE - 16));
+    String length = ex.getRequestHeaders().getFirst("Content-Length");
+    byte[] body = length != null && length.matches("\\d{1,18}") && Long.parseLong(length) > max
+        ? null : is.readNBytes(max);
+    if (body == null || body.length == max && is.read() >= 0)
+      throw new HttpError(413, "the request is larger than " + (max >> 20)
+          + " MB — raise \"maxRequestMB\" in hemera.json if it is meant to be");
+    return body;
   }
 
   public static String readBody(HttpExchange ex) throws IOException
   {
     try (InputStream is = ex.getRequestBody())
     {
-      String body = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+      String body = new String(limited(ex, is), StandardCharsets.UTF_8);
       if (Log.traceOn() && !body.isEmpty())
         Log.trace("http", "request body: " + abbreviate(body, 8000));
       return body;
@@ -145,7 +227,7 @@ public final class Router
   {
     try (InputStream is = ex.getRequestBody())
     {
-      byte[] body = is.readAllBytes();
+      byte[] body = limited(ex, is);
       if (Log.traceOn())
         Log.trace("http", "request body: " + body.length + " bytes");
       return body;

@@ -139,9 +139,12 @@ public final class ImagesApi
 
     Map<String, Object> fields = new LinkedHashMap<>();
     List<Multipart.Part> files = new ArrayList<>();
+    Multipart.Part mask = null;
     for (Multipart.Part p : parts)
     {
-      if (p.isFile())
+      if (p.isFile() && "mask".equals(p.name()))
+        mask = p;
+      else if (p.isFile())
         files.add(p);
       else if (p.name() != null)
         fields.put(p.name(), p.value());
@@ -159,6 +162,8 @@ public final class ImagesApi
     ComfyBridge.Offer offer = cfg.findModel(name) == null ? comfy.find(raw) : null;
     if (offer != null)
     {
+      if (mask != null)
+        throw new HttpError(400, "model '" + offer.id() + "' takes no mask — say in the prompt what to change");
       comfyEdit(ex, offer, fields, files);
       return;
     }
@@ -180,6 +185,9 @@ public final class ImagesApi
       String fileName = f.fileName() == null || f.fileName().isBlank() ? "image" + i + ".png" : f.fileName();
       outParts.add(Multipart.Part.file("image[]", fileName, f.contentType(), f.data()));
     }
+    if (mask != null)
+      outParts.add(Multipart.Part.file("mask", mask.fileName().isBlank() ? "mask.png" : mask.fileName(),
+          mask.contentType(), mask.data()));
 
     String outBoundary = Multipart.randomBoundary();
     byte[] payload = Multipart.write(outParts, outBoundary);
